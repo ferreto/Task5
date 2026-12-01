@@ -1,0 +1,927 @@
+import random
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Optional, Sequence, Union
+
+from playwright.sync_api import ElementHandle, Frame, Locator, Page
+
+
+Scope = Union[Page, Frame]
+
+COUNTRY_SELECTORS = (
+    'select[name="country_id"]',
+    'select[name*="country" i]',
+    'select[id*="country" i]',
+    'select[autocomplete="country"]',
+    'select[data-role="country"]',
+    'select[name*="land" i]',
+    'input[name*="country" i]',
+    'input[id*="country" i]',
+    'input[autocomplete="country"]',
+    '[role="combobox"][name*="country" i]',
+)
+
+POSTCODE_SELECTORS = (
+    'input[name="postcode"]',
+    'input[name*="postcode" i]',
+    'input[id*="postcode" i]',
+    'input[autocomplete="postal-code"]',
+    'input[name*="zip" i]',
+    'input[id*="zip" i]',
+    'input[name*="plz" i]',
+    'input[id*="plz" i]',
+    'input[placeholder*="PLZ" i]',
+    'input[placeholder*="Postleitzahl" i]',
+    'input[aria-label*="PLZ" i]',
+    'textarea[name*="postcode" i]',
+)
+
+CITY_SELECTORS = (
+    'input[name="city"]',
+    'input[name*="city" i]',
+    'input[id*="city" i]',
+    'input[autocomplete="address-level2"]',
+    'input[name*="ort" i]',
+    'input[id*="ort" i]',
+    'input[name*="stadt" i]',
+    'input[placeholder*="Ort" i]',
+    'input[placeholder*="Stadt" i]',
+    'input[aria-label*="Ort" i]',
+    'textarea[name*="city" i]',
+)
+
+STREET_SELECTORS = (
+    'input[name="street[0]"]',
+    'input[name*="street" i]',
+    'input[id*="street" i]',
+    'input[autocomplete="address-line1"]',
+    'input[name*="strasse" i]',
+    'input[name*="straße" i]',
+    'input[name*="adresse" i]',
+    'input[placeholder*="Straße" i]',
+    'input[placeholder*="Strasse" i]',
+    'input[aria-label*="Straße" i]',
+    'textarea[name*="street" i]',
+)
+
+HOUSE_NO_SELECTORS = (
+    'input[name*="house" i]',
+    'input[id*="house" i]',
+    'input[name*="hausnummer" i]',
+    'input[id*="hausnummer" i]',
+    'input[name*="street_number" i]',
+    'input[name*="street-number" i]',
+    'input[name*="streetnumber" i]',
+    'input[name*="house_no" i]',
+    'input[placeholder*="Hausnummer" i]',
+    'input[aria-label*="Hausnummer" i]',
+)
+
+HOUSE_NO_LABELS = (
+    "hausnummer",
+    "haus-nr",
+    "haus nr",
+    "hausnr",
+    "house number",
+    "house no",
+    "street number",
+    "street no",
+)
+
+LABEL_MATCH_JS = r"""
+(input, {exclude, phrases}) => {
+  if (!input || !input.isConnected) return false;
+  if (exclude && input === exclude) return false;
+
+  const norm = (value) => String(value == null ? '' : value)
+    .replace(/\u00a0/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+
+  const texts = [];
+  try {
+    if (input.labels) {
+      Array.from(input.labels).forEach((label) => texts.push(label.innerText || label.textContent || ''));
+    }
+  } catch (error) {}
+  const aria = input.getAttribute('aria-label');
+  if (aria) texts.push(aria);
+  const placeholder = input.getAttribute('placeholder');
+  if (placeholder) texts.push(placeholder);
+  try {
+    if (input.id) {
+      const escaped = window.CSS && CSS.escape ? CSS.escape(input.id) : input.id;
+      const label = document.querySelector('label[for="' + escaped + '"]');
+      if (label) texts.push(label.innerText || label.textContent || '');
+    }
+  } catch (error) {}
+
+  const text = norm(texts.join(' '));
+  if (!text) return false;
+  return phrases.some((phrase) => text.includes(norm(phrase)));
+}
+"""
+
+DEFAULT_SUGGESTION_SELECTORS = (
+    '.q-autocomplete-suggestions .q-autocomplete-suggestion',
+    '.q-autocomplete-suggestion',
+    '[role="option"]',
+    '[role="listbox"] li',
+    '[role="listbox"] [role="option"]',
+    'ul[role="listbox"] li',
+    '.autocomplete li',
+    '.autocomplete-suggestions li',
+    '.autocomplete-suggestion',
+    '.ui-autocomplete li',
+    '[class*="autocomplete"] li',
+    '[class*="suggestion"] li',
+    '[class*="suggestions"] li',
+    '[class*="typeahead"] li',
+    '[class*="dropdown"] li',
+    '[class*="options"] li',
+)
+
+MAX_MATCHES_PER_SELECTOR = 50
+
+SUGGESTION_JS = r"""
+([input, selectors, target, allowAffixes]) => {
+  if (!input || !input.isConnected) return null;
+
+  const norm = (value) => String(value == null ? '' : value)
+    .replace(/\u00a0/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+
+  const targetNorm = norm(target);
+  if (!targetNorm) return null;
+
+  const isVisible = (el) => {
+    if (!el || !el.isConnected || el.nodeType !== 1) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width > 1 && rect.height > 1;
+  };
+
+  const textOf = (el) => norm(el.innerText || el.textContent || el.getAttribute('aria-label') || '');
+
+  const candidates = new Map();
+  const add = (el, score) => {
+    if (!el || el.nodeType !== 1) return;
+    const previous = candidates.has(el) ? candidates.get(el) : -Infinity;
+    if (score > previous) candidates.set(el, score);
+  };
+
+  const nearSelector = '[role="option"], li, [role="listbox"] > *, .q-autocomplete-suggestion, [class*="option"], [class*="suggest"], [class*="autocomplete"] li, [class*="dropdown"] li, button';
+
+  let node = input;
+  for (let depth = 0; depth < 6 && node; depth += 1) {
+    const parent = node.parentElement;
+    if (!parent) break;
+    try {
+      parent.querySelectorAll(nearSelector).forEach((el) => add(el, 120 - depth * 10));
+    } catch (error) {}
+    let sibling = node.nextElementSibling;
+    for (let index = 0; index < 3 && sibling; index += 1) {
+      try {
+        sibling.querySelectorAll(nearSelector).forEach((el) => add(el, 95 - index * 10));
+        if (sibling.matches('[role="listbox"], [class*="suggest"], [class*="autocomplete"], [class*="dropdown"]')) {
+          add(sibling, 90);
+        }
+      } catch (error) {}
+      sibling = sibling.nextElementSibling;
+    }
+    node = parent;
+  }
+
+  for (const selector of selectors) {
+    try {
+      document.querySelectorAll(selector).forEach((el) => add(el, 50));
+    } catch (error) {}
+  }
+
+  const scoreText = (text) => {
+    if (!text) return 0;
+    if (text === targetNorm) return 120;
+    const parts = text
+      .split(/[,|;()\[\]\n\t\/–—-]+/)
+      .map((part) => norm(part))
+      .filter(Boolean);
+    if (parts.includes(targetNorm)) return 100;
+    if (allowAffixes) {
+      if (text.startsWith(targetNorm + ' ')) return 80;
+      if (text.endsWith(' ' + targetNorm)) return 75;
+      if (text.includes(targetNorm)) return 55;
+    }
+    return 0;
+  };
+
+  const matches = [];
+  for (const [el, proximity] of candidates) {
+    if (!isVisible(el)) continue;
+    if (el === input || el.contains(input) || input.contains(el)) continue;
+    const text = textOf(el);
+    const textScore = scoreText(text);
+    if (!textScore) continue;
+    const rect = el.getBoundingClientRect();
+    matches.push({
+      el,
+      text,
+      score: proximity + textScore,
+      area: rect.width * rect.height
+    });
+  }
+
+  if (!matches.length) return null;
+  matches.sort((a, b) => b.score - a.score || a.area - b.area);
+  const matched = matches[0].el;
+  const clickable = matched.closest('[role="option"], li, button, [role="menuitem"], a, [role="listitem"]');
+  return clickable && isVisible(clickable) ? clickable : matched;
+}
+"""
+
+
+class AddressEntryError(RuntimeError):
+    pass
+
+
+@dataclass
+class AddressForm:
+    scope: Scope
+    postcode: Locator
+    city: Locator
+    street: Locator
+    country: Optional[Locator] = None
+    house_no: Optional[Locator] = None
+
+
+@dataclass
+class AddressScenarioOptions:
+    city_pause_min_ms: int = 500
+    city_pause_max_ms: int = 700
+    street_pause_min_ms: int = 500
+    street_pause_max_ms: int = 700
+    autofill_timeout_ms: int = 4000
+    suggestion_timeout_ms: int = 1800
+    suggestion_selectors: Sequence[str] = field(
+        default_factory=lambda: DEFAULT_SUGGESTION_SELECTORS
+    )
+    type_delay_ms: int = 90
+    form_timeout_ms: int = 45000
+
+
+def normalize_text(value) -> str:
+    return " ".join(str(value or "").replace("\u00a0", " ").split()).strip().casefold()
+
+
+def normalize_address_text(value) -> str:
+    text = normalize_text(value).replace("ß", "ss")
+    text = text.replace("straße", "strasse")
+    text = text.replace("str.", "strasse")
+    text = re.sub(r"str\b", "strasse", text)
+    text = re.sub(r"[.\-]", " ", text)
+    return " ".join(text.split())
+
+
+def address_text_matches(value, target) -> bool:
+    value_norm = normalize_address_text(value)
+    target_norm = normalize_address_text(target)
+    if not value_norm or not target_norm:
+        return False
+    if value_norm == target_norm:
+        return True
+    if value_norm.startswith(target_norm + " ") or target_norm.startswith(value_norm + " "):
+        return True
+    return target_norm in value_norm
+
+
+def score_option_text(option_text, target, allow_affixes=True) -> int:
+    text = normalize_address_text(option_text)
+    target_norm = normalize_address_text(target)
+    if not text or not target_norm:
+        return 0
+    if text == target_norm:
+        return 120
+    parts = [
+        normalize_address_text(part)
+        for part in re.split(r"[,|;()\[\]\n\t/–—-]+", text)
+        if normalize_address_text(part)
+    ]
+    if target_norm in parts:
+        return 100
+    if allow_affixes:
+        if text.startswith(target_norm + " "):
+            return 80
+        if text.endswith(" " + target_norm):
+            return 75
+        if target_norm in text:
+            return 55
+    return 0
+
+
+def _is_visible(loc: Locator) -> bool:
+    try:
+        if not loc.is_visible():
+            return False
+        if not loc.is_enabled():
+            return False
+        box = loc.bounding_box()
+        return bool(box and box["width"] > 1 and box["height"] > 1)
+    except Exception:
+        return False
+
+
+def _scopes(page: Page) -> list[Scope]:
+    scopes: list[Scope] = [page]
+    try:
+        main_frame = page.main_frame
+        for frame in page.frames:
+            if frame != main_frame:
+                scopes.append(frame)
+    except Exception:
+        pass
+    return scopes
+
+
+def find_visible(
+    page: Page,
+    selectors: Sequence[str],
+    timeout_ms: int = 0,
+    scope: Optional[Scope] = None,
+) -> Optional[Locator]:
+    scopes = [scope] if scope is not None else _scopes(page)
+    deadline = time.monotonic() + max(0, timeout_ms) / 1000.0
+    first_pass = True
+    while True:
+        for current_scope in scopes:
+            for selector in selectors:
+                try:
+                    locator = current_scope.locator(selector)
+                    count = locator.count()
+                except Exception:
+                    continue
+                for index in range(min(count, MAX_MATCHES_PER_SELECTOR)):
+                    candidate = locator.nth(index)
+                    if _is_visible(candidate):
+                        return candidate
+        if not first_pass and time.monotonic() >= deadline:
+            return None
+        if first_pass and timeout_ms <= 0:
+            return None
+        first_pass = False
+        if time.monotonic() >= deadline:
+            return None
+        page.wait_for_timeout(200)
+
+
+def find_input_by_label(
+    page: Page,
+    phrases: Sequence[str],
+    scope: Scope,
+    exclude: Optional[Locator] = None,
+) -> Optional[Locator]:
+    exclude_handle = None
+    if exclude is not None:
+        try:
+            exclude_handle = exclude.element_handle()
+        except Exception:
+            exclude_handle = None
+
+    for selector in (
+        'input[type="text"]',
+        "input:not([type])",
+        'input[type="number"]',
+        "textarea",
+    ):
+        try:
+            locator = scope.locator(selector)
+            count = locator.count()
+        except Exception:
+            continue
+        for index in range(min(count, MAX_MATCHES_PER_SELECTOR)):
+            candidate = locator.nth(index)
+            if not _is_visible(candidate):
+                continue
+            try:
+                matched = candidate.evaluate(
+                    LABEL_MATCH_JS,
+                    {"exclude": exclude_handle, "phrases": list(phrases)},
+                )
+            except Exception:
+                continue
+            if matched:
+                return candidate
+    return None
+
+
+def wait_for_address_form(page: Page, timeout_ms: int = 45000) -> Optional[AddressForm]:
+    deadline = time.monotonic() + max(0, timeout_ms) / 1000.0
+    while True:
+        for scope in _scopes(page):
+            postcode = find_visible(page, POSTCODE_SELECTORS, 0, scope)
+            if postcode is None:
+                continue
+            city = find_visible(page, CITY_SELECTORS, 0, scope)
+            if city is None:
+                continue
+            street = find_visible(page, STREET_SELECTORS, 0, scope)
+            if street is None:
+                continue
+            country = find_visible(page, COUNTRY_SELECTORS, 0, scope)
+            house_no = find_visible(page, HOUSE_NO_SELECTORS, 0, scope)
+            if house_no is not None:
+                try:
+                    same_as_street = house_no.evaluate(
+                        "(el, other) => el === other", street.element_handle()
+                    )
+                except Exception:
+                    same_as_street = False
+                if same_as_street:
+                    house_no = None
+            if house_no is None:
+                house_no = find_input_by_label(
+                    page, HOUSE_NO_LABELS, scope, exclude=street
+                )
+            return AddressForm(
+                scope=scope,
+                postcode=postcode,
+                city=city,
+                street=street,
+                country=country,
+                house_no=house_no,
+            )
+        if time.monotonic() >= deadline:
+            return None
+        page.wait_for_timeout(250)
+
+
+def scroll_into_view(page: Page, loc: Locator) -> None:
+    try:
+        loc.scroll_into_view_if_needed(timeout=5000)
+    except Exception:
+        try:
+            loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+        except Exception:
+            pass
+    try:
+        page.wait_for_timeout(120)
+    except Exception:
+        pass
+
+
+def _move_to_box(page: Page, box) -> tuple[float, float]:
+    x = box["x"] + box["width"] / 2
+    y = box["y"] + box["height"] / 2
+    page.mouse.move(x, y, steps=10)
+    page.wait_for_timeout(80)
+    return x, y
+
+
+def mouse_click_locator(page: Page, loc: Locator, logger=None) -> None:
+    scroll_into_view(page, loc)
+    try:
+        box = loc.bounding_box()
+        if box:
+            x, y = _move_to_box(page, box)
+            page.mouse.click(x, y)
+            page.wait_for_timeout(120)
+            return
+    except Exception as exc:
+        if logger is not None:
+            logger.debug("mouse click fallback for locator: %s", exc)
+    loc.click(timeout=5000)
+    page.wait_for_timeout(120)
+
+
+def mouse_click_handle(page: Page, handle: ElementHandle, logger=None) -> None:
+    try:
+        handle.scroll_into_view_if_needed()
+    except Exception:
+        pass
+    try:
+        box = handle.bounding_box()
+        if box:
+            x, y = _move_to_box(page, box)
+            page.mouse.click(x, y)
+            page.wait_for_timeout(120)
+            return
+    except Exception as exc:
+        if logger is not None:
+            logger.debug("mouse click fallback for element handle: %s", exc)
+    handle.click()
+    page.wait_for_timeout(120)
+
+
+def read_value(loc: Locator) -> str:
+    try:
+        return loc.input_value()
+    except Exception:
+        try:
+            return loc.inner_text()
+        except Exception:
+            return ""
+
+
+def clear_input(page: Page, loc: Locator) -> None:
+    mouse_click_locator(page, loc)
+    try:
+        loc.press("Control+A")
+        loc.press("Backspace")
+    except Exception:
+        page.keyboard.press("Control+A")
+        page.keyboard.press("Backspace")
+    page.wait_for_timeout(100)
+
+
+def _selected_country_text(loc: Locator) -> str:
+    try:
+        return loc.evaluate(
+            """el => {
+                if (el.tagName && el.tagName.toLowerCase() === 'select') {
+                    const option = el.options[el.selectedIndex];
+                    return option ? (option.textContent || '') : '';
+                }
+                return el.value || el.innerText || el.textContent || '';
+            }"""
+        )
+    except Exception:
+        return ""
+
+
+def _set_native_country(page: Page, country: Locator, logger) -> bool:
+    try:
+        options = country.evaluate(
+            """el => Array.from(el.options || []).map(o => ({
+                value: o.value,
+                text: (o.textContent || '').trim(),
+                disabled: !!o.disabled
+            }))"""
+        )
+    except Exception:
+        options = []
+
+    target_names = {"deutschland", "germany", "de"}
+    chosen = None
+    for option in options:
+        if option.get("disabled"):
+            continue
+        text_norm = normalize_text(option.get("text"))
+        value_norm = normalize_text(option.get("value"))
+        if text_norm in target_names or value_norm in {"de", "deu"}:
+            chosen = option
+            break
+
+    if chosen is not None:
+        try:
+            country.select_option(value=chosen["value"])
+        except Exception as exc:
+            logger.warning("could not select country by value %r: %s", chosen["value"], exc)
+
+    if chosen is None or not (
+        normalize_text(_selected_country_text(country)) in target_names
+        or normalize_text(_selected_country_text(country)) == "germany"
+    ):
+        for label in ("Deutschland", "Germany", "DE"):
+            try:
+                country.select_option(label=label)
+                page.wait_for_timeout(200)
+                if normalize_text(_selected_country_text(country)) in target_names:
+                    break
+            except Exception:
+                pass
+
+    page.wait_for_timeout(300)
+    return normalize_text(_selected_country_text(country)) in target_names
+
+
+def set_country_germany(page: Page, form: AddressForm, logger) -> bool:
+    country = form.country or find_visible(page, COUNTRY_SELECTORS, 1000, form.scope)
+    if country is None:
+        logger.warning("country control not found; assuming the shop default is Germany")
+        return False
+
+    try:
+        tag = country.evaluate("el => (el.tagName || '').toLowerCase()")
+    except Exception:
+        tag = ""
+
+    if tag == "select":
+        if _set_native_country(page, country, logger):
+            logger.info("country set to Deutschland")
+            return True
+        raise AddressEntryError("could not set country to Deutschland")
+
+    mouse_click_locator(page, country, logger)
+    clear_input(page, country)
+    page.keyboard.type("Deutschland", delay=80)
+    page.wait_for_timeout(600)
+
+    handle = find_suggestion(page, country, "Deutschland", 2500, DEFAULT_SUGGESTION_SELECTORS)
+    if handle is not None:
+        mouse_click_handle(page, handle, logger)
+        page.wait_for_timeout(400)
+
+    value = normalize_text(read_value(country) or _selected_country_text(country))
+    if value in {"deutschland", "germany", "de", "deu"} or "deutschland" in value:
+        logger.info("country set to Deutschland")
+        return True
+
+    try:
+        country.fill("Deutschland")
+        page.wait_for_timeout(300)
+        value = normalize_text(read_value(country) or _selected_country_text(country))
+        if "deutschland" in value or value in {"de", "deu"}:
+            logger.info("country set to Deutschland")
+            return True
+    except Exception:
+        pass
+
+    raise AddressEntryError("could not confirm country = Deutschland")
+
+
+def wait_for_city_autofill(
+    page: Page, city: Locator, timeout_ms: int = 4000
+) -> tuple[str, bool]:
+    deadline = time.monotonic() + max(0, timeout_ms) / 1000.0
+    while True:
+        value = read_value(city).strip()
+        if value:
+            return value, True
+        if time.monotonic() >= deadline:
+            return "", False
+        page.wait_for_timeout(250)
+
+
+def find_suggestion(
+    page: Page,
+    input_loc: Locator,
+    target: str,
+    timeout_ms: int,
+    selectors: Sequence[str] = DEFAULT_SUGGESTION_SELECTORS,
+    allow_affixes: bool = True,
+) -> Optional[ElementHandle]:
+    try:
+        input_handle = input_loc.element_handle()
+    except Exception:
+        return None
+    if input_handle is None:
+        return None
+
+    deadline = time.monotonic() + max(0, timeout_ms) / 1000.0
+    while True:
+        try:
+            qwfv_options = page.locator(".q-autocomplete-suggestion")
+            for index in range(min(qwfv_options.count(), 50)):
+                option = qwfv_options.nth(index)
+                if not _is_visible(option):
+                    continue
+                text = option.inner_text()
+                if score_option_text(text, target, allow_affixes=allow_affixes):
+                    handle = option.element_handle()
+                    if handle is not None:
+                        return handle
+        except Exception:
+            pass
+
+        try:
+            handle = page.evaluate_handle(
+                SUGGESTION_JS,
+                [input_handle, list(selectors), target, bool(allow_affixes)],
+            )
+            element = handle.as_element()
+        except Exception:
+            element = None
+
+        if element is not None:
+            try:
+                if element.evaluate(
+                    """el => {
+                        if (!el || !el.isConnected) return false;
+                        const style = window.getComputedStyle(el);
+                        if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
+                        const rect = el.getBoundingClientRect();
+                        return rect.width > 1 && rect.height > 1;
+                    }"""
+                ):
+                    return element
+            except Exception:
+                pass
+
+        if time.monotonic() >= deadline:
+            return None
+        page.wait_for_timeout(200)
+
+
+def type_letter_by_letter_and_pick(
+    page: Page,
+    input_loc: Locator,
+    target: str,
+    field_name: str,
+    options: AddressScenarioOptions,
+    logger,
+    allow_affixes: bool = True,
+    pause_min_ms: Optional[int] = None,
+    pause_max_ms: Optional[int] = None,
+) -> bool:
+    target = str(target or "").strip()
+    if not target:
+        return False
+
+    pause_min = options.city_pause_min_ms if pause_min_ms is None else int(pause_min_ms)
+    pause_max = options.city_pause_max_ms if pause_max_ms is None else int(pause_max_ms)
+    if pause_max < pause_min:
+        pause_min, pause_max = pause_max, pause_min
+
+    mouse_click_locator(page, input_loc, logger)
+    clear_input(page, input_loc)
+
+    typed = ""
+    for letter in target:
+        typed += letter
+        page.keyboard.type(letter)
+        page.wait_for_timeout(random.randint(pause_min, pause_max))
+
+        current = read_value(input_loc)
+        current_norm = normalize_address_text(current)
+        typed_norm = normalize_address_text(typed)
+        autocompleted = bool(
+            current_norm
+            and current_norm != typed_norm
+            and not current_norm.startswith(typed_norm)
+        )
+
+        handle = find_suggestion(
+            page,
+            input_loc,
+            target,
+            options.suggestion_timeout_ms,
+            options.suggestion_selectors,
+            allow_affixes=allow_affixes,
+        )
+        if handle is not None:
+            try:
+                suggestion_text = handle.evaluate(
+                    "el => (el.innerText || el.textContent || '').trim()"
+                )
+            except Exception:
+                suggestion_text = ""
+            logger.info("%s: suggestion %r for %r", field_name, suggestion_text, target)
+            mouse_click_handle(page, handle, logger)
+            page.wait_for_timeout(450)
+
+            value = read_value(input_loc)
+            if address_text_matches(value, target):
+                return True
+            logger.warning(
+                "%s: clicked suggestion %r but field value is %r",
+                field_name,
+                suggestion_text,
+                value,
+            )
+            mouse_click_locator(page, input_loc, logger)
+            try:
+                page.keyboard.press("End")
+            except Exception:
+                pass
+            continue
+
+        if autocompleted:
+            if address_text_matches(current, target):
+                logger.info("%s: extension autofilled %r", field_name, current)
+                return True
+            logger.warning(
+                "%s: field was auto-completed to %r but no target suggestion matched",
+                field_name,
+                current,
+            )
+            return False
+
+    logger.warning("%s: no matching suggestion was selected for %r", field_name, target)
+    return False
+
+
+def fill_postcode(
+    page: Page, form: AddressForm, postcode: str, options: AddressScenarioOptions
+) -> str:
+    mouse_click_locator(page, form.postcode)
+    clear_input(page, form.postcode)
+    page.keyboard.type(postcode, delay=options.type_delay_ms)
+    page.wait_for_timeout(250)
+    return read_value(form.postcode)
+
+
+def append_house_number(
+    page: Page, form: AddressForm, house_no: str, options: AddressScenarioOptions, logger
+) -> str:
+    house_no = str(house_no).strip()
+    if form.house_no is not None:
+        mouse_click_locator(page, form.house_no, logger)
+        clear_input(page, form.house_no)
+        page.keyboard.type(house_no, delay=options.type_delay_ms)
+        page.wait_for_timeout(200)
+        return read_value(form.house_no)
+
+    mouse_click_locator(page, form.street, logger)
+    try:
+        page.keyboard.press("End")
+    except Exception:
+        pass
+    value = read_value(form.street)
+    if value.rstrip().endswith(house_no):
+        return value
+    suffix = house_no if value.endswith(" ") else " " + house_no
+    page.keyboard.type(suffix, delay=options.type_delay_ms)
+    page.wait_for_timeout(200)
+    return read_value(form.street)
+
+
+def run_address_scenario(
+    page: Page,
+    address: dict,
+    options: AddressScenarioOptions,
+    logger,
+    form: Optional[AddressForm] = None,
+) -> dict:
+    if form is None:
+        form = wait_for_address_form(page, options.form_timeout_ms)
+    if form is None:
+        raise AddressEntryError("checkout address form not found")
+
+    country_confirmed = set_country_germany(page, form, logger)
+
+    refreshed = wait_for_address_form(page, 15000)
+    if refreshed is not None:
+        form = refreshed
+
+    if read_value(form.city).strip():
+        clear_input(page, form.city)
+
+    scroll_into_view(page, form.postcode)
+    postcode_value = fill_postcode(page, form, address["postcode"], options)
+
+    city_value, city_autofilled = wait_for_city_autofill(
+        page, form.city, options.autofill_timeout_ms
+    )
+
+    city_suggested = False
+    if not city_autofilled:
+        mouse_click_locator(page, form.city, logger)
+        page.wait_for_timeout(450)
+        city_value = read_value(form.city).strip()
+        if city_value:
+            city_autofilled = True
+        else:
+            city_suggested = type_letter_by_letter_and_pick(
+                page,
+                form.city,
+                address["city"],
+                "city",
+                options,
+                logger,
+                allow_affixes=True,
+                pause_min_ms=options.city_pause_min_ms,
+                pause_max_ms=options.city_pause_max_ms,
+            )
+            city_value = read_value(form.city).strip()
+            if not city_value:
+                logger.warning("city: suggestion selection produced no value; filling directly")
+                form.city.fill(address["city"])
+                city_value = read_value(form.city).strip()
+
+    street_suggested = type_letter_by_letter_and_pick(
+        page,
+        form.street,
+        address["street"],
+        "street",
+        options,
+        logger,
+        allow_affixes=True,
+        pause_min_ms=options.street_pause_min_ms,
+        pause_max_ms=options.street_pause_max_ms,
+    )
+    street_value = read_value(form.street).strip()
+    if not street_value:
+        logger.warning("street: suggestion selection produced no value; filling directly")
+        form.street.fill(address["street"])
+        street_value = read_value(form.street).strip()
+
+    house_value = append_house_number(
+        page, form, address["house_no"], options, logger
+    )
+
+    return {
+        "country": "Deutschland",
+        "country_confirmed": country_confirmed,
+        "postcode_value": postcode_value,
+        "city_value": city_value,
+        "street_value": street_value,
+        "house_no_value": house_value,
+        "city_autofilled": city_autofilled,
+        "city_suggested": city_suggested,
+        "street_suggested": street_suggested,
+    }

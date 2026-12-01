@@ -1,0 +1,12 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+.chrome-profile/
+videos/
+extensions/
+results.json
+INTERNSHIP_TASK_5.txt
+uploads/
+*.tmp
+debug_*.png
