@@ -1,6 +1,6 @@
 import unittest
 
-from cart_checkout import host_and_port, host_matches, normalize_url
+from cart_checkout import _text_matches, host_and_port, host_matches, normalize_url
 
 
 class CartCheckoutHelperTests(unittest.TestCase):
@@ -19,6 +19,12 @@ class CartCheckoutHelperTests(unittest.TestCase):
 
     def test_host_matches_rejects_different_ports(self):
         self.assertFalse(host_matches("https://example.com:8443", "https://example.com"))
+
+    def test_text_matches_uses_word_boundaries(self):
+        self.assertTrue(_text_matches("weiter", ["weiter"]))
+        self.assertFalse(_text_matches("weiterlesen", ["weiter"]))
+        self.assertTrue(_text_matches("alle akzeptieren", ["akzeptieren"]))
+        self.assertFalse(_text_matches("cookie", ["ok"]))
 
 
 if __name__ == "__main__":

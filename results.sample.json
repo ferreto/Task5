@@ -1,0 +1,61 @@
+{
+  "task": "internship-task-5",
+  "generated_at": "2026-12-02T08:37:23.292593+00:00",
+  "started_at": "2026-12-02T08:36:21.417786+00:00",
+  "finished_at": "2026-12-02T08:37:23.292593+00:00",
+  "server": "http://127.0.0.1:8001",
+  "extension_id": "cinhdkgekdggechdehmjpldhjhaefjlc",
+  "profile_dir": ".chrome-profile",
+  "env_file": ".env",
+  "fatal_error": null,
+  "summary": {
+    "total": 1,
+    "success": 1,
+    "address_incomplete": 0,
+    "no_website": 0,
+    "qwfv_not_confirmed": 0,
+    "failed": 0
+  },
+  "results": [
+    {
+      "company_id": 1,
+      "company_name": "nutrimmun GmbH",
+      "status": "success",
+      "video_path": "videos/nutrimmun GmbH__1.webm",
+      "video_url": "http://127.0.0.1:8001/media/1796200642288_nutrimmun%20GmbH__1.webm",
+      "address_source": "db",
+      "postcode": "48155",
+      "city": "Münster",
+      "street": "Am Mittelhafen",
+      "house_no": "56",
+      "country": "Deutschland",
+      "country_confirmed": true,
+      "country_source": "control",
+      "city_autofilled": true,
+      "city_suggested": false,
+      "street_suggested": true,
+      "city_fallback_fill": false,
+      "street_fallback_fill": false,
+      "compliant": true,
+      "compliance_errors": [],
+      "cart_confirmed": true,
+      "checkout_url": "https://nutrimmun.de/checkout/#shipping",
+      "platform": "magento",
+      "platform_markers": [
+        "localStorage:mage-cache-storage",
+        "mage assets",
+        "/static/version",
+        "magento_"
+      ],
+      "extension_id": "cinhdkgekdggechdehmjpldhjhaefjlc",
+      "db_status": 0,
+      "stage": "upload",
+      "duration_seconds": 55.81,
+      "error": null,
+      "postcode_value": "48155",
+      "city_value": "Münster",
+      "street_value": "Am Mittelhafen",
+      "house_no_value": "56"
+    }
+  ]
+}

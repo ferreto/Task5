@@ -25,12 +25,15 @@ SCHEMA_PATH = BASE_DIR / "schema.sql"
 
 
 def db_config(dbname=None):
+    password = os.environ.get("DB_PASSWORD")
+    if not password:
+        raise RuntimeError("DB_PASSWORD must be set in the environment or .env file")
     return {
-        "host": os.environ.get("DB_HOST", "localhost"),
-        "port": os.environ.get("DB_PORT", "5432"),
+        "host": os.environ.get("DB_HOST", "127.0.0.1"),
+        "port": os.environ.get("DB_PORT", "55433"),
         "dbname": dbname or os.environ.get("DB_NAME", "videos"),
         "user": os.environ.get("DB_USER", "video_user"),
-        "password": os.environ.get("DB_PASSWORD", "video_pass"),
+        "password": password,
     }
 
 
@@ -138,7 +141,9 @@ def validate_schema(conn):
         )
 
 
-def select_companies_without_video(conn, company=None, limit=None):
+def select_companies_without_video(
+    conn, company=None, limit=None, retry_failed=False
+):
     conditions = []
     params = []
     query = """
@@ -147,6 +152,8 @@ def select_companies_without_video(conn, company=None, limit=None):
         LEFT JOIN videos v ON v.company_name = c.company_name
         WHERE (v.company_name IS NULL OR BTRIM(COALESCE(v.video_url, '')) = '')
     """
+    if not retry_failed:
+        conditions.append("COALESCE(c.status, 0) = 0")
     if company:
         conditions.append("c.company_name = %s")
         params.append(company)

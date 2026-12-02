@@ -1,7 +1,9 @@
 # Task 5 — QWFV Address-Entry Video Capture
 
 Standalone Python + Playwright tool that records the postal-address entry on
-Magento and Shopware checkout forms for companies without a video.
+Magento checkout forms for companies without a video. Legacy Shopware handling
+remains in the code for compatibility but is outside the Task 5 acceptance
+scope.
 
 Everything needed by Task 5 lives in this folder:
 
@@ -21,11 +23,13 @@ For every selected company the tool:
    address form,
 3. starts a screencast at the moment the address form becomes visible, with a
    visible mouse pointer and click highlighting,
-4. sets the country to Deutschland, enters the postcode, verifies city
-   autofill, types city/street letter by letter and selects suggestions from
-   the QWFV list with the mouse, then appends the house number,
-5. stops the recording, uploads it through the local `POST /upload` endpoint
-   and updates the `companies` row.
+4. assumes Deutschland (or selects it when the checkout exposes a country
+   control), enters the postcode, verifies city autofill, types city/street
+   letter by letter and selects only QWFV suggestions with the mouse, then
+   appends the house number,
+5. stops the recording and uploads it through the local `POST /upload` endpoint
+   only when the QWFV city/street confirmation succeeded; otherwise it records
+   status `6` (`QWFV_NOT_CONFIRMED`) and keeps the video local for diagnosis.
 
 The order is never placed and unrelated fields are left untouched.
 
@@ -35,9 +39,9 @@ The order is never placed and unrelated fields are left untouched.
 - Python 3.9+ (verified with 3.12).
 - Docker Desktop for the bundled PostgreSQL container (optional if you point
   `DB_*` at another PostgreSQL 12+ server).
-- The QWFV extension unpacked so that `manifest.json` is directly inside the
-  folder (already present at
-  `extensions/qwfv-integration-chrome-extension-1.0.0/`).
+- The QWFV extension unpacked so that `manifest.json` is directly inside
+  `extensions/qwfv-integration-chrome-extension-1.0.0/`. The tracked zip has
+  its files at the archive root, so extract it into that folder (see below).
 - A DeepSeek API key only when the Impressum fallback has to run.
 
 The browser is the Chromium bundled with Playwright. Do **not** use Google
@@ -76,7 +80,22 @@ python -m venv .venv
 .venv\Scripts\python.exe -m playwright install chromium
 ```
 
-### 2. Configuration
+### 2. Unpack the QWFV extension
+
+`extensions/` is git-ignored, so a clean checkout must create the unpacked
+folder once. The zip contents are already at the archive root; extract them
+directly into the extension directory:
+
+```powershell
+New-Item -ItemType Directory -Force extensions\qwfv-integration-chrome-extension-1.0.0 | Out-Null
+Expand-Archive -LiteralPath qwfv-integration-chrome-extension-1.0.0.zip `
+  -DestinationPath extensions\qwfv-integration-chrome-extension-1.0.0 -Force
+Test-Path extensions\qwfv-integration-chrome-extension-1.0.0\manifest.json
+```
+
+The last command must print `True`.
+
+### 3. Configuration
 
 Create `.env` from the template (this working copy already has a local,
 git-ignored `.env`):
@@ -85,8 +104,9 @@ git-ignored `.env`):
 Copy-Item .env.example .env
 ```
 
-Values in `.env` never override variables that already exist in the process
-environment.
+Set a non-placeholder `DB_PASSWORD` in `.env` before starting Compose; both the
+container and `db.py` consume it and neither has a fallback password. Values in
+`.env` never override variables that already exist in the process environment.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -94,9 +114,12 @@ environment.
 | `DB_PORT` | `55433` | PostgreSQL host port published by Compose |
 | `DB_NAME` | `videos` | Database name (created automatically) |
 | `DB_USER` | `video_user` | Database role |
-| `DB_PASSWORD` | `video_pass` | Database password |
+| `DB_PASSWORD` | required | Database password (no default; set it in `.env`) |
 | `DEEPSEEK_API_KEY` | — | Used only by the Impressum fallback |
 | `DEEPSEEK_MODEL` | `deepseek-chat` | DeepSeek model |
+| `MAX_TEXT_CHARS` | `8000` | Maximum extracted Impressum text length |
+| `REQUEST_TIMEOUT` | `20` | Impressum HTTP request timeout in seconds |
+| `QWFV_LOG_LEVEL` | `INFO` | Default capture log level |
 | `QWFV_SERVER_URL` | `http://127.0.0.1:8001` | Upload web-service base URL |
 | `QWFV_UPLOAD_HOST` / `QWFV_UPLOAD_PORT` | `127.0.0.1` / `8001` | Web-service bind address |
 | `QWFV_UPLOAD_DIR` | `uploads` | Stored video files |
@@ -111,10 +134,11 @@ project directory; path options passed on the command line are resolved against
 the current working directory. Optional timing overrides
 (`QWFV_CITY_PAUSE_MIN_MS`, `QWFV_CITY_PAUSE_MAX_MS`,
 `QWFV_STREET_PAUSE_MIN_MS`, `QWFV_STREET_PAUSE_MAX_MS`,
-`QWFV_AUTOFILL_TIMEOUT`, `QWFV_SUGGESTION_TIMEOUT`, `QWFV_TYPE_DELAY_MS`) are
-documented in `.env.example`.
+`QWFV_AUTOFILL_TIMEOUT`, `QWFV_SUGGESTION_TIMEOUT`,
+`QWFV_LETTER_PROBE_TIMEOUT`, `QWFV_TYPE_DELAY_MS`) are documented in
+`.env.example`.
 
-### 3. Start the database
+### 4. Start the database
 
 ```powershell
 docker compose up -d
@@ -147,7 +171,7 @@ docker compose down -v
 docker compose up -d
 ```
 
-### 4. Load companies
+### 5. Load companies
 
 The sample `companies.csv` contains two companies with complete postal
 addresses:
@@ -165,7 +189,7 @@ The import is an upsert by `company_name`; empty CSV values never overwrite
 existing non-empty values. `status` is left unchanged for existing rows and
 defaults to `0` for new rows.
 
-### 5. Start the web service
+### 6. Start the web service
 
 In a second terminal:
 
@@ -195,7 +219,7 @@ curl.exe http://127.0.0.1:8001/health
 curl.exe http://127.0.0.1:8001/companies
 ```
 
-### 6. Run the capture tool
+### 7. Run the capture tool
 
 ```powershell
 .venv\Scripts\python.exe capture_address_video.py --company "nutrimmun GmbH" --stop-on-first
@@ -218,6 +242,7 @@ interact with the window while a recording is running.
 |---|---|
 | `--company NAME` | Process exactly one `company_name` |
 | `--limit N` | Process at most N companies |
+| `--retry-failed` | Also select companies whose current status is not `0` |
 | `--extension-dir PATH` | Unpacked extension directory (env: `QWFV_EXTENSION_DIR`) |
 | `--profile-dir PATH` | Persistent Chromium profile (env: `QWFV_PROFILE_DIR`) |
 | `--server URL` | Web-service base URL (env: `QWFV_SERVER_URL`) |
@@ -230,7 +255,7 @@ interact with the window while a recording is running.
 | `--navigation-timeout S` | Page navigation timeout in seconds (default 45) |
 | `--form-timeout S` | Checkout address-form timeout in seconds (default 45) |
 | `--cart-timeout S` | Add-to-cart confirmation timeout in seconds (default 8) |
-| `--suggestion-selectors LIST` | Extra comma-separated suggestion selectors |
+| `--suggestion-selectors LIST` | Extra selectors for the country autocomplete only |
 | `--log-level LEVEL` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
 
 Exit code `0` means the batch finished (even if individual companies failed or
@@ -246,12 +271,15 @@ Company selection uses:
 SELECT c.*
 FROM companies c
 LEFT JOIN videos v ON v.company_name = c.company_name
-WHERE v.company_name IS NULL OR BTRIM(COALESCE(v.video_url, '')) = ''
+WHERE (v.company_name IS NULL OR BTRIM(COALESCE(v.video_url, '')) = '')
+  AND COALESCE(c.status, 0) = 0
 ORDER BY c.id;
 ```
 
-A company is skipped when a `videos` row already has a non-empty `video_url`,
-so re-running is idempotent.
+A company is skipped when a `videos` row already has a non-empty `video_url`.
+By default, companies whose status is not `0` are also skipped; pass
+`--retry-failed` to include them. Re-running an unchanged successful batch is
+therefore idempotent.
 
 Address handling:
 
@@ -263,39 +291,49 @@ Address handling:
 - If the address is still incomplete, status `3` (`ADDRESS_INCOMPLETE`) is
   stored and the company is skipped.
 - A company without a website gets status `5` (`NO_WEBSITE`) and is skipped.
-- After a successful recording and upload, status `0` (`OK`) is stored and
-  `updated_at = NOW()`.
+- After a compliant recording and successful upload, status `0` (`OK`) is
+  stored and `updated_at = NOW()`.
+- If QWFV does not confirm the city/street selection, status `6`
+  (`QWFV_NOT_CONFIRMED`) is stored, the video stays in `videos/`, and no
+  upload happens.
 - Any other processing failure sets status `4` (`ERROR`).
 
 Status enum: `0 OK`, `1 NO_IMPRESSUM_LINK_FOUND`, `2 PARSING_FAILED`,
-`3 ADDRESS_INCOMPLETE`, `4 ERROR`, `5 NO_WEBSITE`.
+`3 ADDRESS_INCOMPLETE`, `4 ERROR`, `5 NO_WEBSITE`,
+`6 QWFV_NOT_CONFIRMED`.
 
 ### Recorded scenario
 
-1. Set country to Deutschland and confirm the selected value.
+1. Use Deutschland. If a country control exists, select and confirm it; if it
+   does not exist, continue with Germany assumed and record
+   `"country_source": "assumed"`.
 2. Click the postcode field and type the postcode.
-3. Poll the city field for autofill. If it stays empty, type the city letter
-   by letter with a 500–700 ms pause after each letter, looking for a QWFV
-   suggestion after every keystroke, and click the matching option.
+3. Poll the city field for autofill. Accept it only when the value matches the
+   target city. Otherwise type the city letter by letter with a 500-700 ms
+   pause after each letter, probing briefly after intermediate letters and
+   waiting the full timeout after the last letter, then click the matching
+   QWFV option.
 4. Click the street field and type the street letter by letter the same way,
-   selecting the matching suggestion with a mouse click.
+   selecting the matching QWFV option with a mouse click. There is no direct
+   `fill()` fallback: if no QWFV option is clicked, the company is not
+   compliant.
 5. Append `" " + house_no` to the selected street, or fill a separate
    house-number field when the checkout provides one. Separate fields are
    detected by their `Hausnummer`/`Haus-Nr`/`house number` label, which covers
-   Magento's relabelled `street[1]` input (e.g. nutrimmun's checkout). Shopware
-   uses a combined `billingAddress[street]` field, so the house number is
-   appended there.
+   Magento's relabelled `street[1]` input (e.g. nutrimmun's checkout).
 
-Shopware age-verification modals and cookie banners are dismissed before the
-cart and checkout interactions. Shopware products without a usable quick-add
-button are opened on their product page for the add-to-cart step.
+A recording is uploaded only when `(city_autofilled or city_suggested)` and
+`street_suggested` are true. The result then contains `"compliant": true` and
+`"compliance_errors": []`. Otherwise the result contains
+`"compliant": false`, the failure details, `"status": "qwfv_not_confirmed"`,
+and status `6` is written to the database.
 
-The suggestion detector combines extension-specific classes
-(`.q-autocomplete-suggestion`), role-based selectors (`[role="option"]`,
-`[role="listbox"] li`), a proximity search around the input, and exact/affix
-text matching with German street normalization (`Straße` / `Strasse` /
-`Str.`). If a shop renders the list differently, inspect its DOM and pass extra
-selectors via `QWFV_SUGGESTION_SELECTORS` or `--suggestion-selectors`.
+City/street suggestions are restricted to the QWFV classes
+`.q-autocomplete-suggestions .q-autocomplete-suggestion`; candidates are also
+ranked by proximity to the active input so another field's menu cannot win.
+The generic role/class selectors are used only for the country autocomplete.
+`QWFV_SUGGESTION_SELECTORS` / `--suggestion-selectors` therefore affect the
+country control, not the strict city/street path.
 
 ### Recording
 
@@ -318,7 +356,8 @@ recordings; the animated mouse pointer and click highlights are unaffected.
 
 Recording begins only after the checkout address form is visible. Do not
 combine it with context-level `record_video_dir`; both use the same underlying
-capture. The screencast writes `videos/<company name>.webm`.
+capture. The screencast writes
+`videos/<sanitized company name>__<company_id>.webm` so names cannot collide.
 
 ## Results
 
@@ -332,13 +371,13 @@ interruption:
   "finished_at": "…",
   "server": "http://127.0.0.1:8001",
   "extension_id": "…",
-  "summary": {"total": 1, "success": 1, "address_incomplete": 0, "no_website": 0, "failed": 0},
+  "summary": {"total": 1, "success": 1, "address_incomplete": 0, "no_website": 0, "qwfv_not_confirmed": 0, "failed": 0},
   "results": [
     {
       "company_id": 1,
       "company_name": "nutrimmun GmbH",
       "status": "success",
-      "video_path": "…/videos/nutrimmun GmbH.webm",
+      "video_path": "videos/nutrimmun GmbH__1.webm",
       "video_url": "http://127.0.0.1:8001/media/…",
       "address_source": "db",
       "postcode": "48155",
@@ -346,9 +385,15 @@ interruption:
       "street": "Am Mittelhafen",
       "house_no": "56",
       "country": "Deutschland",
-      "city_autofilled": false,
-      "city_suggested": true,
+      "country_confirmed": true,
+      "country_source": "control",
+      "city_autofilled": true,
+      "city_suggested": false,
       "street_suggested": true,
+      "city_fallback_fill": false,
+      "street_fallback_fill": false,
+      "compliant": true,
+      "compliance_errors": [],
       "cart_confirmed": true,
       "checkout_url": "https://shop.example/checkout/#shipping",
       "platform": "magento",
@@ -362,10 +407,14 @@ interruption:
 }
 ```
 
+`profile_dir`, `env_file` and `video_path` are stored relative to the project
+when possible. See `results.sample.json` for a complete sample containing only
+the `nutrimmun GmbH` run.
+
 Per-company `status` values: `success`, `address_incomplete`, `no_website`,
-`checkout_failed`, `address_entry_failed`, `recording_failed`, `error`.
-`stage` indicates where a failed company stopped: `checkout`, `recording`,
-`address_entry`, `stop_recording`, `upload`.
+`qwfv_not_confirmed`, `checkout_failed`, `address_entry_failed`,
+`recording_failed`, `error`. `stage` indicates where a failed company stopped:
+`checkout`, `recording`, `address_entry`, `stop_recording`, `upload`.
 
 The upload uses the local web service:
 
@@ -375,8 +424,8 @@ Content-Type: multipart/form-data
 fields: file, company_name
 ```
 
-The service returns `{"company_name": …, "video_url": …}` and upserts the
-`videos` table, which makes the company ineligible for the next run.
+The service returns `{"company_name": …, "video_url": …, "file_path": …}` and
+upserts the `videos` table, which makes the company ineligible for the next run.
 
 ## Tests
 
@@ -387,11 +436,12 @@ Unit tests (no browser, no database):
 ```
 
 The suite covers text/street normalization, suggestion scoring, address merge
-rules, config loading, URL host matching, extension path validation and CSV
-import parsing.
+rules, config loading, URL host matching, extension path validation, CSV import
+parsing, bounded text matching, database selection/retry behavior, status
+labels, result summarization and upload-file cleanup safety.
 
 Live extension smoke test (opens a headed Chromium, uses a temporary profile
-and a local form; takes about 40 seconds):
+and a local form; takes about 20-40 seconds):
 
 ```powershell
 $env:QWFV_RUN_BROWSER_TESTS = "1"
@@ -420,8 +470,8 @@ $files = @(Get-ChildItem *.py | ForEach-Object FullName) + @(Get-ChildItem tests
 | Database connection fails | Run `docker compose ps`; confirm `DB_PORT` is `55433` and matches the published port. The tool creates the DB/schema itself if the role has `CREATEDB` |
 | Missing DeepSeek key | Set `DEEPSEEK_API_KEY` in `.env`, or import companies whose address is already complete (`companies.csv` includes complete addresses) |
 | Checkout form not found | Some shops show a guest step or overlays first; run with `--log-level DEBUG`, open the shop manually to inspect it, and extend the selectors in `cart_checkout.py` |
-| Suggestion list not detected | Inspect the extension's DOM in DevTools and set `QWFV_SUGGESTION_SELECTORS` / `--suggestion-selectors` |
-| City is not autofilled | Expected for postcodes shared by several villages; the letter-by-letter suggestion path handles it |
+| `QWFV_NOT_CONFIRMED` | The city/street value was not confirmed by a QWFV suggestion. Verify the extension is loaded, inspect `.q-autocomplete-suggestions`, and retry with `--retry-failed` |
+| City is not autofilled | Expected for postcodes shared by several villages; the letter-by-letter QWFV suggestion path handles it. If it cannot, status `6` is recorded and no video is uploaded |
 | Upload fails | Verify `curl.exe http://127.0.0.1:8001/health` and that `QWFV_SERVER_URL` points to the running web service |
 | Port already in use | Change `DB_PORT` / `QWFV_UPLOAD_PORT` in `.env` (and restart Compose/the web service) |
 
@@ -429,7 +479,8 @@ $files = @(Get-ChildItem *.py | ForEach-Object FullName) + @(Get-ChildItem tests
 
 - `.env` contains the database password and the DeepSeek key. It is git-ignored;
   never commit it, paste it into logs, or include it in screenshots.
-- `.env.example` contains placeholders only.
+- `.env.example` contains placeholders only. Both `db.py` and Compose require
+  `DB_PASSWORD` to be set; there is no built-in fallback password.
 - The Compose database port is bound to `127.0.0.1`; the web service binds to
   `127.0.0.1` by default.
 - Task 5 only reads company data and writes address/status fields plus the

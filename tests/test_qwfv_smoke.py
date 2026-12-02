@@ -83,6 +83,8 @@ class QwfvExtensionSmokeTests(unittest.TestCase):
         self.assertEqual(result["city_value"], "Framersheim")
         self.assertTrue(result["city_suggested"])
         self.assertTrue(result["street_suggested"])
+        self.assertTrue(result["compliant"])
+        self.assertEqual(result["compliance_errors"], [])
         self.assertIn("Bahnhofstr", result["street_value"])
         self.assertIn("101", result["house_no_value"])
 

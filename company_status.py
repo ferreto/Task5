@@ -8,6 +8,7 @@ class CompanyStatus(IntEnum):
     ADDRESS_INCOMPLETE = 3
     ERROR = 4
     NO_WEBSITE = 5
+    QWFV_NOT_CONFIRMED = 6
 
     @property
     def label(self) -> str:
@@ -27,6 +28,7 @@ _LABELS = {
     CompanyStatus.ADDRESS_INCOMPLETE: "address_incomplete",
     CompanyStatus.ERROR: "error",
     CompanyStatus.NO_WEBSITE: "no_website",
+    CompanyStatus.QWFV_NOT_CONFIRMED: "qwfv_not_confirmed",
 }
 
 PENDING = None

@@ -59,6 +59,22 @@ ADD_TO_CART_TEXTS = (
     "buy now",
 )
 
+SHOP_LISTING_SELECTORS = (
+    "a[href*='/produkte']",
+    "a[href*='/products']",
+    "a[href*='/shop']",
+    "a[href*='/kategorie']",
+    "a[href*='/collections']",
+)
+
+SHOP_LISTING_TEXTS = (
+    "alle produkte",
+    "produkte",
+    "products",
+    "shop",
+    "kategorie",
+)
+
 PRODUCT_LINK_SELECTORS = (
     "a.product-item-link",
     ".product-item a.product",
@@ -335,7 +351,14 @@ def _text_of(loc: Locator) -> str:
 def _text_matches(text: str, phrases: Sequence[str]) -> bool:
     if not text:
         return False
-    return any(address_entry.normalize_text(phrase) in text for phrase in phrases)
+    normalized = address_entry.normalize_text(text)
+    for phrase in phrases:
+        normalized_phrase = address_entry.normalize_text(phrase)
+        if normalized_phrase and re.search(
+            rf"(?<!\w){re.escape(normalized_phrase)}(?!\w)", normalized
+        ):
+            return True
+    return False
 
 
 def find_text_element(
@@ -569,6 +592,41 @@ def _find_product_link(page: Page) -> Optional[Locator]:
     return None
 
 
+def _open_shop_listing(page: Page, options: CheckoutOptions, logger) -> bool:
+    current = urlsplit(page.url)
+    for selector in SHOP_LISTING_SELECTORS:
+        try:
+            locator = page.locator(selector)
+            for index in range(min(locator.count(), 30)):
+                candidate = locator.nth(index)
+                if not _is_visible(candidate):
+                    continue
+                href = candidate.get_attribute("href") or ""
+                if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                    continue
+                target = urlsplit(urljoin(page.url, href))
+                if target.scheme not in {"http", "https"} or target.netloc != current.netloc:
+                    continue
+                target_url = target._replace(fragment="").geturl()
+                if target_url == current._replace(fragment="").geturl():
+                    continue
+                try:
+                    page.goto(
+                        target_url,
+                        wait_until="domcontentloaded",
+                        timeout=options.navigation_timeout_ms,
+                    )
+                    page.wait_for_timeout(1200)
+                    dismiss_overlays(page, logger)
+                    logger.info("opened shop listing: %s", target_url)
+                    return True
+                except Exception as exc:
+                    logger.debug("could not open shop listing %s: %s", target_url, exc)
+        except Exception:
+            pass
+    return False
+
+
 def wait_for_product_link(
     page: Page, timeout_ms: int = PRODUCT_DISCOVERY_TIMEOUT_MS
 ) -> Optional[Locator]:
@@ -779,6 +837,8 @@ def add_product_to_cart(
     add_button = _find_add_button(page, require_enabled=True)
     if add_button is None:
         product_link = wait_for_product_link(page)
+        if product_link is None and _open_shop_listing(page, options, logger):
+            product_link = wait_for_product_link(page, 5000)
         if product_link is None and _search_for_product(page, options, logger):
             product_link = wait_for_product_link(page, 5000)
         if product_link is None:

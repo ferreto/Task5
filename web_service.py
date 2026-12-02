@@ -64,7 +64,7 @@ def _safe_suffix(filename):
     return suffix
 
 
-def _store_upload(file_storage, company_name):
+def _store_upload(file_storage):
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     original = Path(file_storage.filename or "video.webm").name
     stem = sanitize_filename(Path(original).stem) or "video"
@@ -72,6 +72,23 @@ def _store_upload(file_storage, company_name):
     destination = UPLOAD_DIR / stored_name
     file_storage.save(destination)
     return destination, stored_name
+
+
+def _remove_stored_file(file_path):
+    if not file_path:
+        return
+    try:
+        path = Path(file_path).resolve()
+        upload_root = UPLOAD_DIR.resolve()
+        path.relative_to(upload_root)
+    except (OSError, ValueError):
+        return
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        app.logger.warning("could not remove previous upload %s: %s", path, exc)
 
 
 @app.get("/health")
@@ -98,12 +115,22 @@ def upload():
     if file_storage is None or not file_storage.filename:
         return jsonify({"error": "file is required"}), 400
 
-    destination, stored_name = _store_upload(file_storage, company_name)
-    video_url = f"{request.host_url.rstrip('/')}/media/{quote(stored_name)}"
-
     connection = None
+    destination = None
+    previous_path = None
     try:
         connection = _connect()
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT file_path FROM videos WHERE company_name = %s",
+                (company_name,),
+            )
+            row = cur.fetchone()
+            previous_path = row["file_path"] if row is not None else None
+
+        destination, stored_name = _store_upload(file_storage)
+        video_url = f"{request.host_url.rstrip('/')}/media/{quote(stored_name)}"
+
         with connection.cursor() as cur:
             cur.execute(
                 """
@@ -123,15 +150,17 @@ def upload():
                 connection.rollback()
             except Exception:
                 pass
-        try:
-            destination.unlink()
-        except OSError:
-            pass
+        if destination is not None:
+            try:
+                destination.unlink()
+            except OSError:
+                pass
         return jsonify({"error": f"could not store video: {exc}"}), 500
     finally:
         if connection is not None:
             connection.close()
 
+    _remove_stored_file(previous_path)
     return jsonify(
         {
             "company_name": company_name,

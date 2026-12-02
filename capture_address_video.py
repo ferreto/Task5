@@ -69,6 +69,11 @@ def parse_args(argv=None):
     parser.add_argument("--company", help="process only this company_name")
     parser.add_argument("--limit", type=positive_int, help="process at most N companies")
     parser.add_argument(
+        "--retry-failed",
+        action="store_true",
+        help="also process companies whose previous status is not ok",
+    )
+    parser.add_argument(
         "--extension-dir",
         default=str(env_path("QWFV_EXTENSION_DIR", DEFAULT_EXTENSION_DIR)),
         help="unpacked QWFV extension folder containing manifest.json",
@@ -170,6 +175,29 @@ def write_results(path, payload):
     os.replace(temporary, path)
 
 
+def display_path(value):
+    if not value:
+        return value
+    path = Path(value).expanduser().resolve()
+    try:
+        return path.relative_to(BASE_DIR).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def clean_profile_dir(value, logger):
+    path = Path(value).expanduser().resolve()
+    if not path.exists():
+        return
+    for attempt in range(3):
+        shutil.rmtree(path, ignore_errors=True)
+        if not path.exists():
+            return
+        logger.warning("profile directory is still present after cleanup attempt %d", attempt + 1)
+        time.sleep(1)
+    raise RuntimeError(f"could not remove profile directory: {path}")
+
+
 def empty_result(row, address, extension_id=None):
     address_values = address.address if address is not None else {}
     return {
@@ -184,9 +212,15 @@ def empty_result(row, address, extension_id=None):
         "street": address_values.get("street"),
         "house_no": address_values.get("house_no"),
         "country": "Deutschland",
+        "country_confirmed": None,
+        "country_source": None,
         "city_autofilled": None,
         "city_suggested": None,
         "street_suggested": None,
+        "city_fallback_fill": None,
+        "street_fallback_fill": None,
+        "compliant": None,
+        "compliance_errors": None,
         "cart_confirmed": None,
         "checkout_url": None,
         "platform": None,
@@ -250,7 +284,9 @@ def process_company(
     result = empty_result(row, address, extension_id)
     video_dir = Path(args.video_dir).expanduser().resolve()
     video_dir.mkdir(parents=True, exist_ok=True)
-    video_path = video_dir / f"{sanitize_filename(company_name)}.webm"
+    video_path = video_dir / (
+        f"{sanitize_filename(company_name)}__{row.get('id') or 'new'}.webm"
+    )
 
     page = None
     recording = False
@@ -273,7 +309,7 @@ def process_company(
             page, video_path, args.width, args.height
         )
         recording = True
-        result["video_path"] = str(video_path)
+        result["video_path"] = display_path(video_path)
 
         stage = "address_entry"
         logger.info("%s: entering postal address", company_name)
@@ -287,6 +323,7 @@ def process_company(
         for key in (
             "country",
             "country_confirmed",
+            "country_source",
             "postcode_value",
             "city_value",
             "street_value",
@@ -294,6 +331,10 @@ def process_company(
             "city_autofilled",
             "city_suggested",
             "street_suggested",
+            "city_fallback_fill",
+            "street_fallback_fill",
+            "compliant",
+            "compliance_errors",
         ):
             result[key] = scenario.get(key)
 
@@ -301,6 +342,16 @@ def process_company(
         logger.info("%s: stopping recording", company_name)
         video_path = browser.stop_screencast(page, video_path)
         recording = False
+
+        if not scenario.get("compliant"):
+            details = "; ".join(scenario.get("compliance_errors") or [])
+            result["status"] = "qwfv_not_confirmed"
+            result["error"] = details or "QWFV address confirmation was not confirmed"
+            result["db_status"] = mark_db_status(
+                conn, row["id"], CompanyStatus.QWFV_NOT_CONFIRMED, logger
+            )
+            logger.error("%s: QWFV not confirmed: %s", company_name, result["error"])
+            return result
 
         stage = "upload"
         logger.info("%s: uploading video to %s", company_name, args.server)
@@ -358,6 +409,7 @@ def summarize(results):
         "success": 0,
         "address_incomplete": 0,
         "no_website": 0,
+        "qwfv_not_confirmed": 0,
         "failed": 0,
     }
     for result in results:
@@ -368,6 +420,8 @@ def summarize(results):
             summary["address_incomplete"] += 1
         elif status == "no_website":
             summary["no_website"] += 1
+        elif status == "qwfv_not_confirmed":
+            summary["qwfv_not_confirmed"] += 1
         else:
             summary["failed"] += 1
     return summary
@@ -384,8 +438,8 @@ def build_payload(results, args, extension_id, started_at, finished_at, fatal_er
         "finished_at": finished_at,
         "server": args.server,
         "extension_id": extension_id,
-        "profile_dir": str(Path(args.profile_dir).expanduser()),
-        "env_file": str(Path(args.env_file).expanduser()),
+        "profile_dir": display_path(args.profile_dir),
+        "env_file": display_path(args.env_file),
         "fatal_error": fatal_error,
         "summary": summarize(results),
         "results": results,
@@ -423,7 +477,10 @@ def main(argv=None):
     try:
         db.validate_schema(ctx)
         rows = db.select_companies_without_video(
-            ctx, company=args.company, limit=args.limit
+            ctx,
+            company=args.company,
+            limit=args.limit,
+            retry_failed=args.retry_failed,
         )
         logger.info("selected %d companies without a video", len(rows))
         if not rows:
@@ -447,35 +504,14 @@ def main(argv=None):
             )
             return 2
 
-        prepared = []
-        for index, row in enumerate(rows, 1):
-            logger.info(
-                "[%d/%d] preparing %s", index, len(rows), row.get("company_name")
-            )
-            try:
-                prepared.append(
-                    prepare_company(ctx, row, api_key, model, extension_id, logger)
-                )
-            except Exception as exc:
-                logger.exception("%s: preparation failed", row.get("company_name"))
-                result = empty_result(row, None, extension_id)
-                result["status"] = "error"
-                result["error"] = f"{type(exc).__name__}: {exc}"
-                result["db_status"] = mark_db_status(
-                    ctx, row["id"], CompanyStatus.ERROR, logger
-                )
-                prepared.append((row, None, result))
-
-        skip_results = [item[2] for item in prepared if item[2] is not None]
-        results.extend(skip_results)
-        pending = [item for item in prepared if item[2] is None]
         scenario_options = AddressScenarioOptions(
             city_pause_min_ms=env_int("QWFV_CITY_PAUSE_MIN_MS", 500),
             city_pause_max_ms=env_int("QWFV_CITY_PAUSE_MAX_MS", 700),
             street_pause_min_ms=env_int("QWFV_STREET_PAUSE_MIN_MS", 500),
             street_pause_max_ms=env_int("QWFV_STREET_PAUSE_MAX_MS", 700),
-            autofill_timeout_ms=env_int("QWFV_AUTOFILL_TIMEOUT", 4000),
-            suggestion_timeout_ms=env_int("QWFV_SUGGESTION_TIMEOUT", 1800),
+            autofill_timeout_ms=env_int("QWFV_AUTOFILL_TIMEOUT", 6000),
+            suggestion_timeout_ms=env_int("QWFV_SUGGESTION_TIMEOUT", 5000),
+            letter_probe_timeout_ms=env_int("QWFV_LETTER_PROBE_TIMEOUT", 300),
             suggestion_selectors=parse_selectors(args.suggestion_selectors),
             type_delay_ms=env_int("QWFV_TYPE_DELAY_MS", 90),
             form_timeout_ms=args.form_timeout * 1000,
@@ -486,58 +522,99 @@ def main(argv=None):
             cart_timeout_ms=args.cart_timeout * 1000,
         )
 
-        if pending:
-            if args.clean_profile:
-                shutil.rmtree(Path(args.profile_dir).expanduser(), ignore_errors=True)
-            logger.info("launching persistent Chromium with the QWFV extension")
-            with sync_playwright() as playwright:
-                context = None
+        playwright = None
+        context = None
+        try:
+            playwright = sync_playwright().start()
+            for index, row in enumerate(rows, 1):
+                logger.info(
+                    "[%d/%d] preparing %s", index, len(rows), row.get("company_name")
+                )
                 try:
+                    prepared_row, address, skip_result = prepare_company(
+                        ctx, row, api_key, model, extension_id, logger
+                    )
+                except Exception as exc:
+                    logger.exception("%s: preparation failed", row.get("company_name"))
+                    prepared_row = row
+                    address = None
+                    skip_result = empty_result(row, None, extension_id)
+                    skip_result["status"] = "error"
+                    skip_result["error"] = f"{type(exc).__name__}: {exc}"
+                    skip_result["db_status"] = mark_db_status(
+                        ctx, row["id"], CompanyStatus.ERROR, logger
+                    )
+
+                if skip_result is not None:
+                    if context is not None:
+                        skip_result["extension_id"] = extension_id
+                    results.append(skip_result)
+                    write_results(
+                        args.output,
+                        build_payload(
+                            results, args, extension_id, started_at, utc_now()
+                        ),
+                    )
+                    continue
+
+                if context is None:
+                    if args.clean_profile:
+                        clean_profile_dir(args.profile_dir, logger)
+                    logger.info("launching persistent Chromium with the QWFV extension")
                     context, extension_id = browser.launch_persistent(
                         playwright,
                         args.profile_dir,
                         args.extension_dir,
                         {"width": args.width, "height": args.height},
                     )
-                    logger.info("QWFV extension loaded: chrome-extension://%s", extension_id)
-                    for skip_result in skip_results:
-                        skip_result["extension_id"] = extension_id
-                    for row, address, _skip_result in pending:
-                        result = process_company(
-                            context,
-                            ctx,
-                            row,
-                            address,
-                            args,
-                            scenario_options,
-                            checkout_options,
-                            extension_id,
-                            logger,
-                        )
-                        results.append(result)
-                        payload = build_payload(
-                            results, args, extension_id, started_at, utc_now()
-                        )
-                        write_results(args.output, payload)
-                        if result["status"] == "success" and args.stop_on_first:
-                            break
-                finally:
-                    if context is not None:
-                        try:
-                            context.close()
-                        except Exception:
-                            pass
+                    logger.info(
+                        "QWFV extension loaded: chrome-extension://%s", extension_id
+                    )
+                    for previous in results:
+                        previous["extension_id"] = extension_id
+
+                result = process_company(
+                    context,
+                    ctx,
+                    prepared_row,
+                    address,
+                    args,
+                    scenario_options,
+                    checkout_options,
+                    extension_id,
+                    logger,
+                )
+                results.append(result)
+                write_results(
+                    args.output,
+                    build_payload(results, args, extension_id, started_at, utc_now()),
+                )
+                if result["status"] == "success" and args.stop_on_first:
+                    break
+        finally:
+            if context is not None:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+            if playwright is not None:
+                try:
+                    playwright.stop()
+                except Exception:
+                    pass
         payload = build_payload(
             results, args, extension_id, started_at, utc_now()
         )
         write_results(args.output, payload)
         summary = payload["summary"]
         logger.info(
-            "finished: total=%d success=%d address_incomplete=%d no_website=%d failed=%d",
+            "finished: total=%d success=%d address_incomplete=%d no_website=%d "
+            "qwfv_not_confirmed=%d failed=%d",
             summary["total"],
             summary["success"],
             summary["address_incomplete"],
             summary["no_website"],
+            summary["qwfv_not_confirmed"],
             summary["failed"],
         )
         logger.info("results written to %s", args.output)

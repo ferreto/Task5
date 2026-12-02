@@ -143,6 +143,8 @@ DEFAULT_SUGGESTION_SELECTORS = (
     '[class*="options"] li',
 )
 
+QWFV_SUGGESTION_SELECTOR = ".q-autocomplete-suggestions .q-autocomplete-suggestion"
+
 MAX_MATCHES_PER_SELECTOR = 50
 
 SUGGESTION_JS = r"""
@@ -266,8 +268,9 @@ class AddressScenarioOptions:
     city_pause_max_ms: int = 700
     street_pause_min_ms: int = 500
     street_pause_max_ms: int = 700
-    autofill_timeout_ms: int = 4000
-    suggestion_timeout_ms: int = 1800
+    autofill_timeout_ms: int = 6000
+    suggestion_timeout_ms: int = 5000
+    letter_probe_timeout_ms: int = 300
     suggestion_selectors: Sequence[str] = field(
         default_factory=lambda: DEFAULT_SUGGESTION_SELECTORS
     )
@@ -530,10 +533,10 @@ def read_value(loc: Locator) -> str:
 def clear_input(page: Page, loc: Locator) -> None:
     mouse_click_locator(page, loc)
     try:
-        loc.press("Control+A")
+        loc.press("ControlOrMeta+A")
         loc.press("Backspace")
     except Exception:
-        page.keyboard.press("Control+A")
+        page.keyboard.press("ControlOrMeta+A")
         page.keyboard.press("Backspace")
     page.wait_for_timeout(100)
 
@@ -554,6 +557,11 @@ def _selected_country_text(loc: Locator) -> str:
 
 
 def _set_native_country(page: Page, country: Locator, logger) -> bool:
+    target_names = {"deutschland", "germany", "de"}
+    current = normalize_text(_selected_country_text(country))
+    if current in target_names:
+        return True
+
     try:
         options = country.evaluate(
             """el => Array.from(el.options || []).map(o => ({
@@ -565,7 +573,6 @@ def _set_native_country(page: Page, country: Locator, logger) -> bool:
     except Exception:
         options = []
 
-    target_names = {"deutschland", "germany", "de"}
     chosen = None
     for option in options:
         if option.get("disabled"):
@@ -657,6 +664,85 @@ def wait_for_city_autofill(
         page.wait_for_timeout(250)
 
 
+def _menu_distance(input_box, option: Locator) -> Optional[float]:
+    if input_box is None:
+        return 0.0
+    try:
+        menu_box = option.evaluate(
+            """el => {
+                const menu = el.closest('.q-autocomplete-suggestions');
+                if (!menu) return null;
+                const rect = menu.getBoundingClientRect();
+                return {
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom
+                };
+            }"""
+        )
+    except Exception:
+        return None
+    if not menu_box:
+        return None
+    input_left = input_box["x"]
+    input_right = input_box["x"] + input_box["width"]
+    input_top = input_box["y"]
+    input_bottom = input_box["y"] + input_box["height"]
+    dx = max(0.0, menu_box["left"] - input_right, input_left - menu_box["right"])
+    dy = max(0.0, menu_box["top"] - input_bottom, input_top - menu_box["bottom"])
+    if dx > 400 or dy > 500:
+        return None
+    return dy * 4 + dx
+
+
+def find_qwfv_suggestion(
+    page: Page,
+    input_loc: Locator,
+    target: str,
+    allow_affixes: bool = True,
+) -> Optional[ElementHandle]:
+    try:
+        options = page.locator(QWFV_SUGGESTION_SELECTOR)
+        count = min(options.count(), MAX_MATCHES_PER_SELECTOR)
+        input_box = input_loc.bounding_box()
+    except Exception:
+        return None
+
+    best = None
+    best_key = None
+    for index in range(count):
+        option = options.nth(index)
+        if not _is_visible(option):
+            continue
+        try:
+            text = option.inner_text()
+        except Exception:
+            continue
+        score = score_option_text(text, target, allow_affixes=allow_affixes)
+        if not score:
+            continue
+        distance = _menu_distance(input_box, option)
+        if distance is None:
+            continue
+        try:
+            area = option.bounding_box()
+            option_area = area["width"] * area["height"] if area else 0
+        except Exception:
+            option_area = 0
+        key = (-score, distance, option_area)
+        if best_key is None or key < best_key:
+            best_key = key
+            best = option
+
+    if best is None:
+        return None
+    try:
+        return best.element_handle()
+    except Exception:
+        return None
+
+
 def find_suggestion(
     page: Page,
     input_loc: Locator,
@@ -664,6 +750,7 @@ def find_suggestion(
     timeout_ms: int,
     selectors: Sequence[str] = DEFAULT_SUGGESTION_SELECTORS,
     allow_affixes: bool = True,
+    qwfv_only: bool = False,
 ) -> Optional[ElementHandle]:
     try:
         input_handle = input_loc.element_handle()
@@ -674,43 +761,36 @@ def find_suggestion(
 
     deadline = time.monotonic() + max(0, timeout_ms) / 1000.0
     while True:
-        try:
-            qwfv_options = page.locator(".q-autocomplete-suggestion")
-            for index in range(min(qwfv_options.count(), 50)):
-                option = qwfv_options.nth(index)
-                if not _is_visible(option):
-                    continue
-                text = option.inner_text()
-                if score_option_text(text, target, allow_affixes=allow_affixes):
-                    handle = option.element_handle()
-                    if handle is not None:
-                        return handle
-        except Exception:
-            pass
+        handle = find_qwfv_suggestion(
+            page, input_loc, target, allow_affixes=allow_affixes
+        )
+        if handle is not None:
+            return handle
 
-        try:
-            handle = page.evaluate_handle(
-                SUGGESTION_JS,
-                [input_handle, list(selectors), target, bool(allow_affixes)],
-            )
-            element = handle.as_element()
-        except Exception:
-            element = None
-
-        if element is not None:
+        if not qwfv_only:
             try:
-                if element.evaluate(
-                    """el => {
-                        if (!el || !el.isConnected) return false;
-                        const style = window.getComputedStyle(el);
-                        if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
-                        const rect = el.getBoundingClientRect();
-                        return rect.width > 1 && rect.height > 1;
-                    }"""
-                ):
-                    return element
+                handle = page.evaluate_handle(
+                    SUGGESTION_JS,
+                    [input_handle, list(selectors), target, bool(allow_affixes)],
+                )
+                element = handle.as_element()
             except Exception:
-                pass
+                element = None
+
+            if element is not None:
+                try:
+                    if element.evaluate(
+                        """el => {
+                            if (!el || !el.isConnected) return false;
+                            const style = window.getComputedStyle(el);
+                            if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
+                            const rect = el.getBoundingClientRect();
+                            return rect.width > 1 && rect.height > 1;
+                        }"""
+                    ):
+                        return element
+                except Exception:
+                    pass
 
         if time.monotonic() >= deadline:
             return None
@@ -741,7 +821,7 @@ def type_letter_by_letter_and_pick(
     clear_input(page, input_loc)
 
     typed = ""
-    for letter in target:
+    for index, letter in enumerate(target):
         typed += letter
         page.keyboard.type(letter)
         page.wait_for_timeout(random.randint(pause_min, pause_max))
@@ -755,13 +835,19 @@ def type_letter_by_letter_and_pick(
             and not current_norm.startswith(typed_norm)
         )
 
+        timeout_ms = (
+            options.suggestion_timeout_ms
+            if index == len(target) - 1
+            else options.letter_probe_timeout_ms
+        )
         handle = find_suggestion(
             page,
             input_loc,
             target,
-            options.suggestion_timeout_ms,
+            timeout_ms,
             options.suggestion_selectors,
             allow_affixes=allow_affixes,
+            qwfv_only=True,
         )
         if handle is not None:
             try:
@@ -791,11 +877,8 @@ def type_letter_by_letter_and_pick(
             continue
 
         if autocompleted:
-            if address_text_matches(current, target):
-                logger.info("%s: extension autofilled %r", field_name, current)
-                return True
             logger.warning(
-                "%s: field was auto-completed to %r but no target suggestion matched",
+                "%s: field was auto-completed to %r without a QWFV suggestion click",
                 field_name,
                 current,
             )
@@ -867,15 +950,33 @@ def run_address_scenario(
     city_value, city_autofilled = wait_for_city_autofill(
         page, form.city, options.autofill_timeout_ms
     )
+    if city_autofilled and not address_text_matches(city_value, address["city"]):
+        logger.warning(
+            "city: autofill returned %r instead of %r; using QWFV suggestions",
+            city_value,
+            address["city"],
+        )
+        clear_input(page, form.city)
+        city_value = ""
+        city_autofilled = False
 
     city_suggested = False
     if not city_autofilled:
         mouse_click_locator(page, form.city, logger)
         page.wait_for_timeout(450)
         city_value = read_value(form.city).strip()
-        if city_value:
+        if city_value and address_text_matches(city_value, address["city"]):
             city_autofilled = True
-        else:
+        elif city_value:
+            logger.warning(
+                "city: autofill returned %r instead of %r; using QWFV suggestions",
+                city_value,
+                address["city"],
+            )
+            clear_input(page, form.city)
+            city_value = ""
+
+        if not city_autofilled:
             city_suggested = type_letter_by_letter_and_pick(
                 page,
                 form.city,
@@ -888,10 +989,11 @@ def run_address_scenario(
                 pause_max_ms=options.city_pause_max_ms,
             )
             city_value = read_value(form.city).strip()
-            if not city_value:
-                logger.warning("city: suggestion selection produced no value; filling directly")
-                form.city.fill(address["city"])
-                city_value = read_value(form.city).strip()
+
+    if not (city_autofilled or city_suggested):
+        logger.warning(
+            "city: QWFV suggestion not confirmed; leaving the field without direct fill"
+        )
 
     street_suggested = type_letter_by_letter_and_pick(
         page,
@@ -905,18 +1007,25 @@ def run_address_scenario(
         pause_max_ms=options.street_pause_max_ms,
     )
     street_value = read_value(form.street).strip()
-    if not street_value:
-        logger.warning("street: suggestion selection produced no value; filling directly")
-        form.street.fill(address["street"])
-        street_value = read_value(form.street).strip()
+    if not street_suggested:
+        logger.warning(
+            "street: QWFV suggestion not confirmed; leaving the field without direct fill"
+        )
 
     house_value = append_house_number(
         page, form, address["house_no"], options, logger
     )
 
+    compliance_errors = []
+    if not (city_autofilled or city_suggested):
+        compliance_errors.append("city QWFV suggestion not confirmed")
+    if not street_suggested:
+        compliance_errors.append("street QWFV suggestion not confirmed")
+
     return {
         "country": "Deutschland",
         "country_confirmed": country_confirmed,
+        "country_source": "control" if country_confirmed else "assumed",
         "postcode_value": postcode_value,
         "city_value": city_value,
         "street_value": street_value,
@@ -924,4 +1033,8 @@ def run_address_scenario(
         "city_autofilled": city_autofilled,
         "city_suggested": city_suggested,
         "street_suggested": street_suggested,
+        "city_fallback_fill": False,
+        "street_fallback_fill": False,
+        "compliant": not compliance_errors,
+        "compliance_errors": compliance_errors,
     }
