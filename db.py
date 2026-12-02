@@ -142,23 +142,28 @@ def validate_schema(conn):
 
 
 def select_companies_without_video(
-    conn, company=None, limit=None, retry_failed=False
+    conn, company=None, limit=None, retry_failed=False, replace_video=False
 ):
+    if replace_video and not company:
+        raise ValueError("replace_video requires a company name")
     conditions = []
     params = []
-    query = """
-        SELECT c.*
-        FROM companies c
-        LEFT JOIN videos v ON v.company_name = c.company_name
-        WHERE (v.company_name IS NULL OR BTRIM(COALESCE(v.video_url, '')) = '')
-    """
+    if not replace_video:
+        conditions.append(
+            "(v.company_name IS NULL OR BTRIM(COALESCE(v.video_url, '')) = '')"
+        )
     if not retry_failed:
         conditions.append("COALESCE(c.status, 0) = 0")
     if company:
         conditions.append("c.company_name = %s")
         params.append(company)
+    query = """
+        SELECT c.*
+        FROM companies c
+        LEFT JOIN videos v ON v.company_name = c.company_name
+    """
     if conditions:
-        query += " AND " + " AND ".join(conditions)
+        query += " WHERE " + " AND ".join(conditions)
     query += " ORDER BY c.id"
     if limit:
         query += " LIMIT %s"

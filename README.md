@@ -174,7 +174,9 @@ docker compose up -d
 ### 5. Load companies
 
 The sample `companies.csv` contains two companies with complete postal
-addresses:
+addresses. `nutrimmun GmbH` is the Magento sample; `Barolo & Champagne GbR`
+is retained as legacy Shopware coverage and is intentionally absent from
+`results.sample.json`.
 
 ```powershell
 .venv\Scripts\python.exe import_companies.py companies.csv
@@ -231,6 +233,7 @@ Batch examples:
 .venv\Scripts\python.exe capture_address_video.py --limit 3
 .venv\Scripts\python.exe capture_address_video.py --limit 10 --stop-on-first
 .venv\Scripts\python.exe capture_address_video.py --company "nutrimmun GmbH" --clean-profile --log-level DEBUG
+.venv\Scripts\python.exe capture_address_video.py --company "nutrimmun GmbH" --clean-profile --replace-video --retry-failed --stop-on-first
 ```
 
 A headed Chromium window opens and is driven automatically. Do not resize or
@@ -243,6 +246,7 @@ interact with the window while a recording is running.
 | `--company NAME` | Process exactly one `company_name` |
 | `--limit N` | Process at most N companies |
 | `--retry-failed` | Also select companies whose current status is not `0` |
+| `--replace-video` | With `--company`, re-record and replace that company's existing video |
 | `--extension-dir PATH` | Unpacked extension directory (env: `QWFV_EXTENSION_DIR`) |
 | `--profile-dir PATH` | Persistent Chromium profile (env: `QWFV_PROFILE_DIR`) |
 | `--server URL` | Web-service base URL (env: `QWFV_SERVER_URL`) |
@@ -280,6 +284,10 @@ A company is skipped when a `videos` row already has a non-empty `video_url`.
 By default, companies whose status is not `0` are also skipped; pass
 `--retry-failed` to include them. Re-running an unchanged successful batch is
 therefore idempotent.
+
+`--replace-video` is the explicit exception: it requires `--company`, bypasses
+the no-video filter for that one company, and lets `POST /upload` upsert the
+existing `videos` row. Add `--retry-failed` when the previous status is not `0`.
 
 Address handling:
 
@@ -343,20 +351,31 @@ The tool uses the per-page Screencast API (Playwright >= 1.59):
 page.screencast.show_actions(
     cursor="pointer",
     duration=600,
-    style={"title": "display: none"},
+    style={
+        "title": "display: none",
+        "highlight": "outline: 3px solid #ffb300; outline-offset: 2px; ...",
+        "point": "width: 24px; height: 24px; border-radius: 50%; ...",
+    },
 )
 page.screencast.start(path=str(video_path), size={"width": 1280, "height": 720})
 # ... address scenario ...
 page.screencast.stop()
 ```
 
-The action-title overlay is hidden so technical labels such as
-`Select option locator("select[name="country_id"]").first` do not appear in
-recordings; the animated mouse pointer and click highlights are unaffected.
+Playwright renders the element box only when `style.highlight` is non-empty.
+Address interactions therefore use `locator.click()` / `ElementHandle.click()`
+(not raw `page.mouse.click()`) so the click target has a box, and fields are
+centered with `scrollIntoView({block: "center"})` before clicking so sticky
+headers cannot cover them. The action-title overlay stays hidden so technical
+labels such as `Select option locator("select[name="country_id"]").first` do
+not appear in recordings.
 
-Recording begins only after the checkout address form is visible. Do not
-combine it with context-level `record_video_dir`; both use the same underlying
-capture. The screencast writes
+Recording begins only after the checkout address form is visible and the QWFV
+content script has attached to its postcode, city and street fields. If the
+attachment is missing, the checkout page is reloaded while the form is still
+empty (up to two attempts) before recording starts. Do not combine the tool
+with context-level `record_video_dir`; both use the same underlying capture.
+The screencast writes
 `videos/<sanitized company name>__<company_id>.webm` so names cannot collide.
 
 ## Results
@@ -414,7 +433,8 @@ the `nutrimmun GmbH` run.
 Per-company `status` values: `success`, `address_incomplete`, `no_website`,
 `qwfv_not_confirmed`, `checkout_failed`, `address_entry_failed`,
 `recording_failed`, `error`. `stage` indicates where a failed company stopped:
-`checkout`, `recording`, `address_entry`, `stop_recording`, `upload`.
+`checkout`, `qwfv_ready`, `recording`, `address_entry`, `stop_recording`,
+`upload`.
 
 The upload uses the local web service:
 

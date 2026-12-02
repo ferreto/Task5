@@ -1,15 +1,145 @@
+import io
 import logging
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
+from address_entry import AddressEntryError
 from capture_address_video import (
     BASE_DIR,
     clean_profile_dir,
     display_path,
     empty_result,
+    ensure_qwfv_attachment,
+    parse_args,
+    qwfv_attached,
     summarize,
+    wait_for_qwfv_attachment,
 )
+
+
+class FakeLocator:
+    def __init__(self, qautocomplete="on", error=None):
+        self.qautocomplete = qautocomplete
+        self.error = error
+
+    def get_attribute(self, name):
+        if self.error is not None:
+            raise self.error
+        if name != "qautocomplete":
+            return None
+        return self.qautocomplete
+
+
+class FakeForm:
+    def __init__(self, qautocomplete="on", error=None):
+        self.postcode = FakeLocator(qautocomplete, error)
+        self.city = FakeLocator(qautocomplete, error)
+        self.street = FakeLocator(qautocomplete, error)
+
+
+class FakePage:
+    def __init__(self):
+        self.reload_calls = []
+        self.wait_calls = []
+
+    def reload(self, **kwargs):
+        self.reload_calls.append(kwargs)
+
+    def wait_for_timeout(self, timeout):
+        self.wait_calls.append(timeout)
+
+
+class QwfvAttachmentTests(unittest.TestCase):
+    def test_qwfv_attached_requires_all_form_fields(self):
+        self.assertTrue(qwfv_attached(FakeForm("on")))
+        self.assertFalse(qwfv_attached(FakeForm("")))
+        self.assertFalse(qwfv_attached(FakeForm(error=RuntimeError("detached"))))
+
+    def test_wait_for_qwfv_attachment_returns_ready_form_without_waiting(self):
+        page = FakePage()
+        form = FakeForm("on")
+
+        self.assertTrue(wait_for_qwfv_attachment(page, form, timeout_ms=0))
+        self.assertEqual(page.wait_calls, [])
+
+    def test_wait_for_qwfv_attachment_times_out(self):
+        page = FakePage()
+
+        self.assertFalse(
+            wait_for_qwfv_attachment(page, FakeForm(""), timeout_ms=0)
+        )
+        self.assertEqual(page.wait_calls, [])
+
+    def test_ensure_qwfv_attachment_returns_ready_form(self):
+        page = FakePage()
+        form = FakeForm("on")
+
+        result = ensure_qwfv_attachment(
+            page,
+            form,
+            {"id": 1},
+            SimpleNamespace(navigation_timeout_ms=1000),
+            Mock(),
+        )
+
+        self.assertIs(result, form)
+        self.assertEqual(page.reload_calls, [])
+
+    def test_ensure_qwfv_attachment_reloads_until_ready(self):
+        page = FakePage()
+        stale_form = FakeForm("")
+        ready_form = FakeForm("on")
+        checkout_options = SimpleNamespace(navigation_timeout_ms=1000)
+
+        with patch(
+            "capture_address_video.wait_for_qwfv_attachment",
+            side_effect=[False, True],
+        ), patch(
+            "capture_address_video.cart_checkout.advance_to_address_form",
+            return_value=ready_form,
+        ) as advance:
+            result = ensure_qwfv_attachment(
+                page,
+                stale_form,
+                {"id": 1},
+                checkout_options,
+                Mock(),
+            )
+
+        self.assertIs(result, ready_form)
+        self.assertEqual(len(page.reload_calls), 1)
+        self.assertEqual(
+            page.reload_calls[0],
+            {"wait_until": "domcontentloaded", "timeout": 1000},
+        )
+        advance.assert_called_once()
+
+    def test_ensure_qwfv_attachment_raises_after_reload_attempts(self):
+        page = FakePage()
+        checkout_options = SimpleNamespace(navigation_timeout_ms=1000)
+
+        with patch(
+            "capture_address_video.wait_for_qwfv_attachment",
+            return_value=False,
+        ), patch(
+            "capture_address_video.cart_checkout.advance_to_address_form",
+            return_value=FakeForm(""),
+        ):
+            with self.assertRaises(AddressEntryError):
+                ensure_qwfv_attachment(
+                    page,
+                    FakeForm(""),
+                    {"id": 1},
+                    checkout_options,
+                    Mock(),
+                    attempts=2,
+                )
+
+        self.assertEqual(len(page.reload_calls), 2)
 
 
 class CaptureResultTests(unittest.TestCase):
@@ -58,6 +188,18 @@ class CaptureResultTests(unittest.TestCase):
             (profile / "state").write_text("x", encoding="utf-8")
             clean_profile_dir(profile, logging.getLogger("test"))
             self.assertFalse(profile.exists())
+
+
+class CaptureArgsTests(unittest.TestCase):
+    def test_replace_video_requires_company(self):
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                parse_args(["--replace-video"])
+
+    def test_replace_video_accepts_company(self):
+        args = parse_args(["--replace-video", "--company", "Example"])
+        self.assertTrue(args.replace_video)
+        self.assertEqual(args.company, "Example")
 
 
 if __name__ == "__main__":

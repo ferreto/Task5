@@ -43,6 +43,23 @@ class DatabaseSelectionTests(unittest.TestCase):
         db.select_companies_without_video(connection, retry_failed=True)
         self.assertNotIn("COALESCE(c.status, 0) = 0", connection.last_cursor.query)
 
+    def test_default_selection_skips_existing_videos(self):
+        connection = FakeConnection()
+        db.select_companies_without_video(connection)
+        self.assertIn("v.company_name IS NULL", connection.last_cursor.query)
+
+    def test_replace_video_removes_video_filter_for_one_company(self):
+        connection = FakeConnection()
+        db.select_companies_without_video(
+            connection, company="Example", replace_video=True
+        )
+        self.assertNotIn("v.company_name IS NULL", connection.last_cursor.query)
+        self.assertIn("c.company_name = %s", connection.last_cursor.query)
+
+    def test_replace_video_requires_company(self):
+        with self.assertRaises(ValueError):
+            db.select_companies_without_video(FakeConnection(), replace_video=True)
+
 
 class DatabaseConfigTests(unittest.TestCase):
     def test_password_is_required(self):

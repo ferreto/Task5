@@ -31,6 +31,7 @@ from address_entry import (
     AddressEntryError,
     AddressScenarioOptions,
     run_address_scenario,
+    scroll_into_view,
 )
 from company_status import CompanyStatus
 from video_client import UploadVideo
@@ -72,6 +73,11 @@ def parse_args(argv=None):
         "--retry-failed",
         action="store_true",
         help="also process companies whose previous status is not ok",
+    )
+    parser.add_argument(
+        "--replace-video",
+        action="store_true",
+        help="with --company, re-record and replace an existing video",
     )
     parser.add_argument(
         "--extension-dir",
@@ -149,7 +155,10 @@ def parse_args(argv=None):
         default=os.environ.get("QWFV_LOG_LEVEL", "INFO"),
         help="DEBUG, INFO, WARNING, ERROR",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.replace_video and not args.company:
+        parser.error("--replace-video requires --company")
+    return args
 
 
 def configure_logging(level):
@@ -268,6 +277,58 @@ def prepare_company(conn, row, api_key, model, extension_id, logger):
     return row, address, None
 
 
+def qwfv_attached(form) -> bool:
+    for locator in (form.postcode, form.city, form.street):
+        try:
+            if not locator.get_attribute("qautocomplete"):
+                return False
+        except Exception:
+            return False
+    return True
+
+
+def wait_for_qwfv_attachment(page, form, timeout_ms=3000) -> bool:
+    deadline = time.monotonic() + max(0, timeout_ms) / 1000.0
+    while True:
+        if qwfv_attached(form):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        page.wait_for_timeout(250)
+
+
+def ensure_qwfv_attachment(
+    page,
+    form,
+    company_row,
+    checkout_options,
+    logger,
+    attempts=2,
+):
+    if wait_for_qwfv_attachment(page, form):
+        return form
+
+    for attempt in range(1, attempts + 1):
+        logger.warning(
+            "QWFV did not initialize on the checkout form; reloading "
+            "(attempt %d/%d)",
+            attempt,
+            attempts,
+        )
+        page.reload(
+            wait_until="domcontentloaded",
+            timeout=checkout_options.navigation_timeout_ms,
+        )
+        form = cart_checkout.advance_to_address_form(
+            page, company_row, checkout_options, logger
+        )
+        if wait_for_qwfv_attachment(page, form, timeout_ms=5000):
+            logger.info("QWFV initialized after checkout reload")
+            return form
+
+    raise AddressEntryError("QWFV did not initialize on the checkout form")
+
+
 def process_company(
     context,
     conn,
@@ -303,6 +364,19 @@ def process_company(
         result["platform_markers"] = preparation.platform_markers
         result["cart_confirmed"] = preparation.cart_confirmed
 
+        stage = "qwfv_ready"
+        form = ensure_qwfv_attachment(
+            page,
+            preparation.form,
+            row,
+            checkout_options,
+            logger,
+        )
+        result["checkout_url"] = page.url
+
+        scroll_into_view(page, form.postcode)
+        page.wait_for_timeout(300)
+
         stage = "recording"
         logger.info("%s: address form visible; starting recording", company_name)
         video_path = browser.start_screencast(
@@ -318,7 +392,7 @@ def process_company(
             address.address,
             scenario_options,
             logger,
-            form=preparation.form,
+            form=form,
         )
         for key in (
             "country",
@@ -481,8 +555,12 @@ def main(argv=None):
             company=args.company,
             limit=args.limit,
             retry_failed=args.retry_failed,
+            replace_video=args.replace_video,
         )
-        logger.info("selected %d companies without a video", len(rows))
+        if args.replace_video:
+            logger.info("selected %d companies for video replacement", len(rows))
+        else:
+            logger.info("selected %d companies without a video", len(rows))
         if not rows:
             payload = build_payload(
                 results, args, None, started_at, utc_now()

@@ -241,7 +241,21 @@ def start_screencast(page: Page, video_path, width: int, height: int) -> Path:
         page.screencast.show_actions(
             cursor="pointer",
             duration=600,
-            style={"title": "display: none"},
+            style={
+                "title": "display: none",
+                "highlight": (
+                    "outline: 3px solid #ffb300; "
+                    "outline-offset: 2px; "
+                    "background: rgba(255, 179, 0, 0.18); "
+                    "border-radius: 4px"
+                ),
+                "point": (
+                    "width: 24px; height: 24px; "
+                    "border-radius: 50%; "
+                    "background: rgba(255, 179, 0, 0.35); "
+                    "border: 2px solid #ff8f00"
+                ),
+            },
         )
         page.screencast.start(
             path=str(path),

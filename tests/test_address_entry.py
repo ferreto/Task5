@@ -1,11 +1,65 @@
 import unittest
+from unittest.mock import Mock
 
 from address_entry import (
     address_text_matches,
+    mouse_click_handle,
+    mouse_click_locator,
     normalize_address_text,
     normalize_text,
     score_option_text,
+    scroll_into_view,
 )
+
+
+class FakeLocator:
+    def __init__(self):
+        self.evaluate_calls = []
+        self.click_calls = []
+
+    def evaluate(self, script):
+        self.evaluate_calls.append(script)
+
+    def click(self, **kwargs):
+        self.click_calls.append(kwargs)
+
+    def scroll_into_view_if_needed(self, **kwargs):
+        raise AssertionError("centered scroll should not fall back")
+
+
+class FakeHandle(FakeLocator):
+    pass
+
+
+class AddressInteractionTests(unittest.TestCase):
+    def test_scroll_into_view_always_centers(self):
+        page = Mock()
+        locator = FakeLocator()
+
+        scroll_into_view(page, locator)
+
+        self.assertIn("block: 'center'", locator.evaluate_calls[0])
+        page.wait_for_timeout.assert_called_once_with(150)
+
+    def test_mouse_click_locator_uses_playwright_click(self):
+        page = Mock()
+        locator = FakeLocator()
+
+        mouse_click_locator(page, locator)
+
+        self.assertEqual(locator.click_calls[0]["steps"], 10)
+        self.assertEqual(locator.click_calls[0]["scroll"], "none")
+        page.mouse.click.assert_not_called()
+
+    def test_mouse_click_handle_uses_playwright_click(self):
+        page = Mock()
+        handle = FakeHandle()
+
+        mouse_click_handle(page, handle)
+
+        self.assertEqual(handle.click_calls[0]["steps"], 10)
+        self.assertEqual(handle.click_calls[0]["scroll"], "none")
+        page.mouse.click.assert_not_called()
 
 
 class AddressNormalizationTests(unittest.TestCase):

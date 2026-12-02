@@ -463,60 +463,72 @@ def wait_for_address_form(page: Page, timeout_ms: int = 45000) -> Optional[Addre
         page.wait_for_timeout(250)
 
 
-def scroll_into_view(page: Page, loc: Locator) -> None:
+_CENTER_SCROLL_JS = (
+    "el => el.scrollIntoView({block: 'center', inline: 'nearest', "
+    "behavior: 'instant'})"
+)
+
+
+def _center_scroll(page: Page, target) -> bool:
     try:
-        loc.scroll_into_view_if_needed(timeout=5000)
+        target.evaluate(_CENTER_SCROLL_JS)
+        return True
     except Exception:
+        return False
+    finally:
         try:
-            loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+            page.wait_for_timeout(150)
         except Exception:
             pass
-    try:
-        page.wait_for_timeout(120)
-    except Exception:
-        pass
 
 
-def _move_to_box(page: Page, box) -> tuple[float, float]:
-    x = box["x"] + box["width"] / 2
-    y = box["y"] + box["height"] / 2
-    page.mouse.move(x, y, steps=10)
-    page.wait_for_timeout(80)
-    return x, y
+def scroll_into_view(page: Page, loc: Locator) -> None:
+    if not _center_scroll(page, loc):
+        try:
+            loc.scroll_into_view_if_needed(timeout=5000)
+        except Exception:
+            pass
+
+
+def scroll_handle_into_view(page: Page, handle: ElementHandle) -> None:
+    if not _center_scroll(page, handle):
+        try:
+            handle.scroll_into_view_if_needed()
+        except Exception:
+            pass
 
 
 def mouse_click_locator(page: Page, loc: Locator, logger=None) -> None:
     scroll_into_view(page, loc)
     try:
-        box = loc.bounding_box()
-        if box:
-            x, y = _move_to_box(page, box)
-            page.mouse.click(x, y)
-            page.wait_for_timeout(120)
-            return
+        loc.click(timeout=5000, steps=10, scroll="none")
     except Exception as exc:
         if logger is not None:
-            logger.debug("mouse click fallback for locator: %s", exc)
-    loc.click(timeout=5000)
+            logger.debug("centered locator click failed; retrying: %s", exc)
+        try:
+            loc.click(timeout=5000, steps=10)
+        except Exception as retry_exc:
+            if logger is not None:
+                logger.debug("locator click retry failed; forcing click: %s", retry_exc)
+            scroll_into_view(page, loc)
+            loc.click(timeout=5000, steps=10, force=True)
     page.wait_for_timeout(120)
 
 
 def mouse_click_handle(page: Page, handle: ElementHandle, logger=None) -> None:
+    scroll_handle_into_view(page, handle)
     try:
-        handle.scroll_into_view_if_needed()
-    except Exception:
-        pass
-    try:
-        box = handle.bounding_box()
-        if box:
-            x, y = _move_to_box(page, box)
-            page.mouse.click(x, y)
-            page.wait_for_timeout(120)
-            return
+        handle.click(timeout=5000, steps=10, scroll="none")
     except Exception as exc:
         if logger is not None:
-            logger.debug("mouse click fallback for element handle: %s", exc)
-    handle.click()
+            logger.debug("centered handle click failed; retrying: %s", exc)
+        try:
+            handle.click(timeout=5000, steps=10)
+        except Exception as retry_exc:
+            if logger is not None:
+                logger.debug("handle click retry failed; forcing click: %s", retry_exc)
+            scroll_handle_into_view(page, handle)
+            handle.click(timeout=5000, steps=10, force=True)
     page.wait_for_timeout(120)
 
 
