@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from address_entry import AddressEntryError
+from company_status import CompanyStatus
 from capture_address_video import (
     BASE_DIR,
     clean_profile_dir,
@@ -15,6 +16,7 @@ from capture_address_video import (
     empty_result,
     ensure_qwfv_attachment,
     parse_args,
+    process_company,
     qwfv_attached,
     summarize,
     wait_for_qwfv_attachment,
@@ -160,16 +162,18 @@ class CaptureResultTests(unittest.TestCase):
             {"status": "address_incomplete"},
             {"status": "no_website"},
             {"status": "qwfv_not_confirmed"},
+            {"status": "unsupported_platform"},
             {"status": "error"},
         ]
         self.assertEqual(
             summarize(results),
             {
-                "total": 5,
+                "total": 6,
                 "success": 1,
                 "address_incomplete": 1,
                 "no_website": 1,
                 "qwfv_not_confirmed": 1,
+                "unsupported_platform": 1,
                 "failed": 1,
             },
         )
@@ -188,6 +192,51 @@ class CaptureResultTests(unittest.TestCase):
             (profile / "state").write_text("x", encoding="utf-8")
             clean_profile_dir(profile, logging.getLogger("test"))
             self.assertFalse(profile.exists())
+
+
+class UnsupportedPlatformTests(unittest.TestCase):
+    def run_process(self, error):
+        row = {"id": 2, "company_name": "Shop GbR", "web": "https://shop.example"}
+        conn = Mock()
+        logger = logging.getLogger("test-unsupported-platform")
+        args = SimpleNamespace(
+            video_dir=tempfile.mkdtemp(), width=1280, height=720, server="http://x"
+        )
+        with patch("capture_address_video.browser.new_page", return_value=Mock()), patch(
+            "capture_address_video.cart_checkout.reach_checkout", side_effect=error
+        ), patch("capture_address_video.mark_db_status", return_value=7) as mark, patch(
+            "capture_address_video.UploadVideo"
+        ) as upload, patch(
+            "capture_address_video.browser.start_screencast"
+        ) as start:
+            result = process_company(
+                Mock(), conn, row, Mock(address={}), args, Mock(), Mock(), "ext", logger
+            )
+        return result, mark, upload, start
+
+    def test_non_magento_shop_is_skipped_with_own_status(self):
+        from cart_checkout import UnsupportedPlatformError
+
+        result, mark, upload, start = self.run_process(
+            UnsupportedPlatformError("shopware", ["window.shopwareAnalytics"])
+        )
+        self.assertEqual(result["status"], "unsupported_platform")
+        self.assertEqual(result["platform"], "shopware")
+        self.assertEqual(result["platform_markers"], ["window.shopwareAnalytics"])
+        self.assertEqual(result["db_status"], 7)
+        self.assertEqual(result["stage"], "checkout")
+        self.assertIn("Magento", result["error"])
+        mark.assert_called_once()
+        self.assertEqual(mark.call_args.args[2], CompanyStatus.UNSUPPORTED_PLATFORM)
+        start.assert_not_called()
+        upload.assert_not_called()
+
+    def test_ordinary_checkout_error_is_not_unsupported_platform(self):
+        from cart_checkout import CheckoutError
+
+        result, mark, _, _ = self.run_process(CheckoutError("form not found"))
+        self.assertEqual(result["status"], "checkout_failed")
+        self.assertEqual(mark.call_args.args[2], CompanyStatus.ERROR)
 
 
 class CaptureArgsTests(unittest.TestCase):

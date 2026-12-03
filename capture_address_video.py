@@ -437,6 +437,15 @@ def process_company(
         result["status"] = "success"
         logger.info("%s: done: %s", company_name, video_url)
 
+    except cart_checkout.UnsupportedPlatformError as exc:
+        result["platform"] = exc.platform
+        result["platform_markers"] = exc.markers
+        result["status"] = "unsupported_platform"
+        result["error"] = str(exc)
+        result["db_status"] = mark_db_status(
+            conn, row["id"], CompanyStatus.UNSUPPORTED_PLATFORM, logger
+        )
+        logger.warning("%s: skipped: %s", company_name, exc)
     except cart_checkout.CheckoutError as exc:
         result["status"] = "checkout_failed"
         result["error"] = str(exc)
@@ -470,7 +479,7 @@ def process_company(
         result["stage"] = stage
         result["duration_seconds"] = round(time.monotonic() - started, 2)
 
-    if result["status"] != "success" and result["status"] != "address_incomplete":
+    if result["status"] not in ("success", "address_incomplete", "unsupported_platform"):
         result["db_status"] = mark_db_status(
             conn, row["id"], CompanyStatus.ERROR, logger
         )
@@ -484,6 +493,7 @@ def summarize(results):
         "address_incomplete": 0,
         "no_website": 0,
         "qwfv_not_confirmed": 0,
+        "unsupported_platform": 0,
         "failed": 0,
     }
     for result in results:
@@ -496,6 +506,8 @@ def summarize(results):
             summary["no_website"] += 1
         elif status == "qwfv_not_confirmed":
             summary["qwfv_not_confirmed"] += 1
+        elif status == "unsupported_platform":
+            summary["unsupported_platform"] += 1
         else:
             summary["failed"] += 1
     return summary
@@ -687,12 +699,13 @@ def main(argv=None):
         summary = payload["summary"]
         logger.info(
             "finished: total=%d success=%d address_incomplete=%d no_website=%d "
-            "qwfv_not_confirmed=%d failed=%d",
+            "qwfv_not_confirmed=%d unsupported_platform=%d failed=%d",
             summary["total"],
             summary["success"],
             summary["address_incomplete"],
             summary["no_website"],
             summary["qwfv_not_confirmed"],
+            summary["unsupported_platform"],
             summary["failed"],
         )
         logger.info("results written to %s", args.output)

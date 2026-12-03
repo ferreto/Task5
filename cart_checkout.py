@@ -252,6 +252,28 @@ class CheckoutError(RuntimeError):
     pass
 
 
+SUPPORTED_PLATFORM = "magento"
+
+
+def is_unsupported_platform(platform: Optional[str]) -> bool:
+    """True when the shop was positively identified as a non-Magento platform.
+
+    ``unknown`` is not treated as unsupported: a Magento shop whose home page
+    carries too few markers must not be skipped by mistake. Such a shop is
+    still stopped safely later if QWFV does not attach to its checkout form.
+    """
+    return platform not in (SUPPORTED_PLATFORM, "unknown", None, "")
+
+
+class UnsupportedPlatformError(CheckoutError):
+    def __init__(self, platform: str, markers: Optional[list] = None):
+        super().__init__(
+            f"unsupported shop platform '{platform}': Task 5 supports Magento only"
+        )
+        self.platform = platform
+        self.markers = list(markers or [])
+
+
 @dataclass
 class CheckoutOptions:
     navigation_timeout_ms: int = 45000
@@ -1059,6 +1081,9 @@ def reach_checkout(
     logger,
 ) -> CheckoutPreparation:
     _, platform, markers = open_shop(page, company_row.get("web"), options, logger)
+    if is_unsupported_platform(platform):
+        logger.warning("shop platform is %s, not Magento; skipping", platform)
+        raise UnsupportedPlatformError(platform, markers)
     cart_confirmed = add_product_to_cart(page, options, logger)
     go_to_cart(page, options, logger, platform=platform)
     go_to_checkout(page, options, logger, platform=platform)

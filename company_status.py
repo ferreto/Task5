@@ -9,6 +9,7 @@ class CompanyStatus(IntEnum):
     ERROR = 4
     NO_WEBSITE = 5
     QWFV_NOT_CONFIRMED = 6
+    UNSUPPORTED_PLATFORM = 7
 
     @property
     def label(self) -> str:
@@ -29,6 +30,7 @@ _LABELS = {
     CompanyStatus.ERROR: "error",
     CompanyStatus.NO_WEBSITE: "no_website",
     CompanyStatus.QWFV_NOT_CONFIRMED: "qwfv_not_confirmed",
+    CompanyStatus.UNSUPPORTED_PLATFORM: "unsupported_platform",
 }
 
 PENDING = None

@@ -1,9 +1,10 @@
 # Task 5 — QWFV Address-Entry Video Capture
 
 Standalone Python + Playwright tool that records the postal-address entry on
-Magento checkout forms for companies without a video. Legacy Shopware handling
-remains in the code for compatibility but is outside the Task 5 acceptance
-scope.
+Magento checkout forms for companies without a video. Task 5 supports Magento
+shops only: a shop detected as another platform (Shopware, Shopify,
+WooCommerce) is skipped with its own status `7` (`UNSUPPORTED_PLATFORM`), see
+[Non-Magento shops](#non-magento-shops).
 
 Everything needed by Task 5 lives in this folder:
 
@@ -19,8 +20,9 @@ For every selected company the tool:
 
 1. ensures `postcode`, `city`, `street`, and `house_no` are present (running
    the built-in Impressum/DeepSeek extraction as a fallback),
-2. opens the company shop, adds a product to the cart and reaches the checkout
-   address form,
+2. opens the company shop and checks the platform (a non-Magento shop is
+   skipped here, before anything is added to the cart), then adds a product to
+   the cart and reaches the checkout address form,
 3. starts a screencast at the moment the address form becomes visible, with a
    visible mouse pointer and click highlighting,
 4. assumes Deutschland (or selects it when the checkout exposes a country
@@ -174,8 +176,9 @@ docker compose up -d
 ### 5. Load companies
 
 The sample `companies.csv` contains two companies with complete postal
-addresses. `nutrimmun GmbH` is the Magento sample; `Barolo & Champagne GbR`
-is retained as legacy Shopware coverage and is intentionally absent from
+addresses. `nutrimmun GmbH` is the Magento sample. `Barolo & Champagne GbR`
+runs on Shopware and is kept deliberately as a non-Magento example: the tool
+skips it with status `7` (`unsupported_platform`) and it is absent from
 `results.sample.json`.
 
 ```powershell
@@ -304,11 +307,36 @@ Address handling:
 - If QWFV does not confirm the city/street selection, status `6`
   (`QWFV_NOT_CONFIRMED`) is stored, the video stays in `videos/`, and no
   upload happens.
+- If the shop is detected as a non-Magento platform, status `7`
+  (`UNSUPPORTED_PLATFORM`) is stored and the company is skipped.
 - Any other processing failure sets status `4` (`ERROR`).
 
 Status enum: `0 OK`, `1 NO_IMPRESSUM_LINK_FOUND`, `2 PARSING_FAILED`,
 `3 ADDRESS_INCOMPLETE`, `4 ERROR`, `5 NO_WEBSITE`,
-`6 QWFV_NOT_CONFIRMED`.
+`6 QWFV_NOT_CONFIRMED`, `7 UNSUPPORTED_PLATFORM`.
+
+### Non-Magento shops
+
+The QWFV extension is built for the Magento checkout, so only Magento shops are
+recorded. Right after the shop's home page opens, the tool detects the platform
+(Magento, Shopware, Shopify, WooCommerce) from page markers:
+
+- A shop positively detected as **Shopware, Shopify or WooCommerce** is skipped
+  immediately: no product is added to the cart, no checkout is opened and no
+  recording starts. The result has `"status": "unsupported_platform"`, `"stage":
+  "checkout"`, the detected `platform` and its `platform_markers`, and status
+  `7` is written to the database. Nothing is uploaded.
+- A shop detected as **Magento** runs the full scenario.
+- A shop whose platform is **`unknown`** (too few markers on the home page) is
+  not skipped, so a real Magento shop with a sparse home page is not lost. If it
+  turns out not to be Magento, it ends safely at a later step: `checkout_failed`,
+  `address_entry_failed` (QWFV did not attach to the form) or
+  `qwfv_not_confirmed`. None of these uploads a video.
+
+Companies with status `7` are not selected by default. `--retry-failed` selects
+them again; they are re-checked and skipped again unless the shop has moved to
+Magento. A skipped company does not stop `--stop-on-first`, which stops only
+after a successful recording.
 
 ### Recorded scenario
 
@@ -390,7 +418,7 @@ interruption:
   "finished_at": "…",
   "server": "http://127.0.0.1:8001",
   "extension_id": "…",
-  "summary": {"total": 1, "success": 1, "address_incomplete": 0, "no_website": 0, "qwfv_not_confirmed": 0, "failed": 0},
+  "summary": {"total": 1, "success": 1, "address_incomplete": 0, "no_website": 0, "qwfv_not_confirmed": 0, "unsupported_platform": 0, "failed": 0},
   "results": [
     {
       "company_id": 1,
@@ -431,8 +459,8 @@ when possible. See `results.sample.json` for a complete sample containing only
 the `nutrimmun GmbH` run.
 
 Per-company `status` values: `success`, `address_incomplete`, `no_website`,
-`qwfv_not_confirmed`, `checkout_failed`, `address_entry_failed`,
-`recording_failed`, `error`. `stage` indicates where a failed company stopped:
+`qwfv_not_confirmed`, `unsupported_platform`, `checkout_failed`,
+`address_entry_failed`, `recording_failed`, `error`. `stage` indicates where a failed company stopped:
 `checkout`, `qwfv_ready`, `recording`, `address_entry`, `stop_recording`,
 `upload`.
 
@@ -490,6 +518,7 @@ $files = @(Get-ChildItem *.py | ForEach-Object FullName) + @(Get-ChildItem tests
 | Database connection fails | Run `docker compose ps`; confirm `DB_PORT` is `55433` and matches the published port. The tool creates the DB/schema itself if the role has `CREATEDB` |
 | Missing DeepSeek key | Set `DEEPSEEK_API_KEY` in `.env`, or import companies whose address is already complete (`companies.csv` includes complete addresses) |
 | Checkout form not found | Some shops show a guest step or overlays first; run with `--log-level DEBUG`, open the shop manually to inspect it, and extend the selectors in `cart_checkout.py` |
+| `UNSUPPORTED_PLATFORM` | The shop is not Magento (see [Non-Magento shops](#non-magento-shops)). This is expected and not an error; no video is recorded. Check `platform` and `platform_markers` in `results.json` if you think the shop is Magento |
 | `QWFV_NOT_CONFIRMED` | The city/street value was not confirmed by a QWFV suggestion. Verify the extension is loaded, inspect `.q-autocomplete-suggestions`, and retry with `--retry-failed` |
 | City is not autofilled | Expected for postcodes shared by several villages; the letter-by-letter QWFV suggestion path handles it. If it cannot, status `6` is recorded and no video is uploaded |
 | Upload fails | Verify `curl.exe http://127.0.0.1:8001/health` and that `QWFV_SERVER_URL` points to the running web service |
