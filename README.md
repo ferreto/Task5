@@ -358,6 +358,10 @@ after a successful recording.
    detected by their `Hausnummer`/`Haus-Nr`/`house number` label, which covers
    Magento's relabelled `street[1]` input (e.g. nutrimmun's checkout).
 
+Before typing, each target field is cleared in place (focus, select all,
+Backspace) so values restored by the shop or browser are not mistaken for
+QWFV selections.
+
 A recording is uploaded only when `(city_autofilled or city_suggested)` and
 `street_suggested` are true. The result then contains `"compliant": true` and
 `"compliance_errors": []`. Otherwise the result contains
@@ -396,7 +400,10 @@ Address interactions therefore use `locator.click()` / `ElementHandle.click()`
 centered with `scrollIntoView({block: "center"})` before clicking so sticky
 headers cannot cover them. The action-title overlay stays hidden so technical
 labels such as `Select option locator("select[name="country_id"]").first` do
-not appear in recordings.
+not appear in recordings. Field clearing uses the focused locator plus
+`page.keyboard.press(...)`, not `locator.press(...)`: the screencast annotates
+every input action, and locator-targeted key presses would add two extra
+highlight boxes before the actual typing.
 
 Recording begins only after the checkout address form is visible and the QWFV
 content script has attached to its postcode, city and street fields. If the
@@ -485,8 +492,9 @@ Unit tests (no browser, no database):
 
 The suite covers text/street normalization, suggestion scoring, address merge
 rules, config loading, URL host matching, extension path validation, CSV import
-parsing, bounded text matching, database selection/retry behavior, status
-labels, result summarization and upload-file cleanup safety.
+parsing, bounded text matching, address-field clearing (one click, keyboard
+presses for clearing), database selection/retry behavior, status labels, result
+summarization and upload-file cleanup safety.
 
 Live extension smoke test (opens a headed Chromium, uses a temporary profile
 and a local form; takes about 20-40 seconds):
@@ -547,6 +555,8 @@ $files = @(Get-ChildItem *.py | ForEach-Object FullName) + @(Get-ChildItem tests
 - Only one capture mechanism can be active at a time, so the tool uses the
   per-page screencast and not `record_video_dir`.
 - Reusing `.chrome-profile` preserves cookies and the extension between runs.
-  The first run on a new shop may still face cookie banners or Cloudflare
-  challenges; the tool dismisses common overlays and aborts cleanly on
-  Cloudflare interstitials.
+  It can also restore the previous checkout address, so the recording starts
+  with old values that the scenario clears before typing; use `--clean-profile`
+  when the video must start with empty fields. The first run on a new shop may
+  still face cookie banners or Cloudflare challenges; the tool dismisses common
+  overlays and aborts cleanly on Cloudflare interstitials.

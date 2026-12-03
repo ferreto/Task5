@@ -542,14 +542,16 @@ def read_value(loc: Locator) -> str:
             return ""
 
 
-def clear_input(page: Page, loc: Locator) -> None:
-    mouse_click_locator(page, loc)
-    try:
-        loc.press("ControlOrMeta+A")
-        loc.press("Backspace")
-    except Exception:
-        page.keyboard.press("ControlOrMeta+A")
-        page.keyboard.press("Backspace")
+def clear_input(page: Page, loc: Locator, click: bool = True) -> None:
+    if click:
+        mouse_click_locator(page, loc)
+    else:
+        try:
+            loc.focus()
+        except Exception:
+            mouse_click_locator(page, loc)
+    page.keyboard.press("ControlOrMeta+A")
+    page.keyboard.press("Backspace")
     page.wait_for_timeout(100)
 
 
@@ -636,7 +638,7 @@ def set_country_germany(page: Page, form: AddressForm, logger) -> bool:
         raise AddressEntryError("could not set country to Deutschland")
 
     mouse_click_locator(page, country, logger)
-    clear_input(page, country)
+    clear_input(page, country, click=False)
     page.keyboard.type("Deutschland", delay=80)
     page.wait_for_timeout(600)
 
@@ -819,6 +821,7 @@ def type_letter_by_letter_and_pick(
     allow_affixes: bool = True,
     pause_min_ms: Optional[int] = None,
     pause_max_ms: Optional[int] = None,
+    focus: bool = True,
 ) -> bool:
     target = str(target or "").strip()
     if not target:
@@ -829,8 +832,9 @@ def type_letter_by_letter_and_pick(
     if pause_max < pause_min:
         pause_min, pause_max = pause_max, pause_min
 
-    mouse_click_locator(page, input_loc, logger)
-    clear_input(page, input_loc)
+    if focus:
+        mouse_click_locator(page, input_loc, logger)
+    clear_input(page, input_loc, click=False)
 
     typed = ""
     for index, letter in enumerate(target):
@@ -881,7 +885,10 @@ def type_letter_by_letter_and_pick(
                 suggestion_text,
                 value,
             )
-            mouse_click_locator(page, input_loc, logger)
+            try:
+                input_loc.focus()
+            except Exception:
+                mouse_click_locator(page, input_loc, logger)
             try:
                 page.keyboard.press("End")
             except Exception:
@@ -904,7 +911,7 @@ def fill_postcode(
     page: Page, form: AddressForm, postcode: str, options: AddressScenarioOptions
 ) -> str:
     mouse_click_locator(page, form.postcode)
-    clear_input(page, form.postcode)
+    clear_input(page, form.postcode, click=False)
     page.keyboard.type(postcode, delay=options.type_delay_ms)
     page.wait_for_timeout(250)
     return read_value(form.postcode)
@@ -916,12 +923,16 @@ def append_house_number(
     house_no = str(house_no).strip()
     if form.house_no is not None:
         mouse_click_locator(page, form.house_no, logger)
-        clear_input(page, form.house_no)
+        clear_input(page, form.house_no, click=False)
         page.keyboard.type(house_no, delay=options.type_delay_ms)
         page.wait_for_timeout(200)
         return read_value(form.house_no)
 
-    mouse_click_locator(page, form.street, logger)
+    scroll_into_view(page, form.street)
+    try:
+        form.street.focus()
+    except Exception:
+        mouse_click_locator(page, form.street, logger)
     try:
         page.keyboard.press("End")
     except Exception:
@@ -954,7 +965,11 @@ def run_address_scenario(
         form = refreshed
 
     if read_value(form.city).strip():
-        clear_input(page, form.city)
+        try:
+            form.city.focus()
+        except Exception:
+            pass
+        clear_input(page, form.city, click=False)
 
     scroll_into_view(page, form.postcode)
     postcode_value = fill_postcode(page, form, address["postcode"], options)
@@ -962,19 +977,27 @@ def run_address_scenario(
     city_value, city_autofilled = wait_for_city_autofill(
         page, form.city, options.autofill_timeout_ms
     )
+    city_focused = False
     if city_autofilled and not address_text_matches(city_value, address["city"]):
         logger.warning(
             "city: autofill returned %r instead of %r; using QWFV suggestions",
             city_value,
             address["city"],
         )
-        clear_input(page, form.city)
+        try:
+            form.city.focus()
+        except Exception:
+            pass
+        clear_input(page, form.city, click=False)
+        city_focused = True
         city_value = ""
         city_autofilled = False
 
     city_suggested = False
     if not city_autofilled:
-        mouse_click_locator(page, form.city, logger)
+        if not city_focused:
+            mouse_click_locator(page, form.city, logger)
+            city_focused = True
         page.wait_for_timeout(450)
         city_value = read_value(form.city).strip()
         if city_value and address_text_matches(city_value, address["city"]):
@@ -985,7 +1008,7 @@ def run_address_scenario(
                 city_value,
                 address["city"],
             )
-            clear_input(page, form.city)
+            clear_input(page, form.city, click=False)
             city_value = ""
 
         if not city_autofilled:
@@ -999,6 +1022,7 @@ def run_address_scenario(
                 allow_affixes=True,
                 pause_min_ms=options.city_pause_min_ms,
                 pause_max_ms=options.city_pause_max_ms,
+                focus=not city_focused,
             )
             city_value = read_value(form.city).strip()
 
