@@ -14,6 +14,7 @@
     "address_incomplete": 0,
     "no_website": 0,
     "qwfv_not_confirmed": 0,
+    "unsupported_platform": 0,
     "failed": 0
   },
   "results": [
