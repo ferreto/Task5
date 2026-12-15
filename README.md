@@ -25,10 +25,10 @@ For every selected company the tool:
    the cart and reaches the checkout address form,
 3. starts a screencast at the moment the address form becomes visible, with a
    visible mouse pointer and click highlighting,
-4. assumes Deutschland (or selects it when the checkout exposes a country
-   control), enters the postcode, verifies city autofill, types city/street
-   letter by letter and selects only QWFV suggestions with the mouse, then
-   appends the house number,
+4. uses the company's country (Deutschland by default, or selects the
+   configured country when the checkout exposes a control), enters the
+   postcode, verifies city autofill, types city/street letter by letter and
+   selects only QWFV suggestions with the mouse, then appends the house number,
 5. stops the recording and uploads it through the local `POST /upload` endpoint
    only when the QWFV city/street confirmation succeeded; otherwise it records
    status `6` (`QWFV_NOT_CONFIRMED`) and keeps the video local for diagnosis.
@@ -64,6 +64,8 @@ extensions. The browser is always headed.
 | `web_service.py` | Standalone upload/media/API web service |
 | `import_companies.py` | CSV importer/upsert for the `companies` table |
 | `companies.csv` | Sample companies with complete addresses |
+| `companies_batch.csv` | Task 5 batch input used for the 10-company run |
+| `scripts/patch_qwfv_extension.py` | Applies the QWFV site-config patch to the unpacked extension |
 | `impressum.py` | Page fetching/text extraction/DeepSeek client |
 | `video_client.py` | Upload/download client |
 | `config.py` | `.env` loading and path helpers |
@@ -96,6 +98,16 @@ Test-Path extensions\qwfv-integration-chrome-extension-1.0.0\manifest.json
 ```
 
 The last command must print `True`.
+
+Apply the QWFV site-config patch to the unpacked extension:
+
+```powershell
+python scripts\patch_qwfv_extension.py
+```
+
+The script keeps the original bundle as `content.bundle.js.orig` and is safe to
+re-run. It adds the field mappings used by the Magento 1/custom checkouts. Use
+`--extension-dir PATH` if the extension was unpacked elsewhere.
 
 ### 3. Configuration
 
@@ -340,8 +352,9 @@ after a successful recording.
 
 ### Recorded scenario
 
-1. Use Deutschland. If a country control exists, select and confirm it; if it
-   does not exist, continue with Germany assumed and record
+1. Use the country from the company record (Deutschland by default). If a
+   country control exists, select and confirm it; if it does not exist,
+   continue with that country assumed and record
    `"country_source": "assumed"`.
 2. Click the postcode field and type the postcode.
 3. Poll the city field for autofill. Accept it only when the value matches the

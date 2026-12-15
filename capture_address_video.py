@@ -30,6 +30,7 @@ from address_entry import (
     DEFAULT_SUGGESTION_SELECTORS,
     AddressEntryError,
     AddressScenarioOptions,
+    country_display_name,
     run_address_scenario,
     scroll_into_view,
 )
@@ -220,7 +221,7 @@ def empty_result(row, address, extension_id=None):
         "city": address_values.get("city"),
         "street": address_values.get("street"),
         "house_no": address_values.get("house_no"),
-        "country": "Deutschland",
+        "country": country_display_name(address.country if address is not None else "Deutschland"),
         "country_confirmed": None,
         "country_source": None,
         "city_autofilled": None,
@@ -393,6 +394,7 @@ def process_company(
             scenario_options,
             logger,
             form=form,
+            country=address.country,
         )
         for key in (
             "country",

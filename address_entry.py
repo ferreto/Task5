@@ -282,6 +282,40 @@ def normalize_text(value) -> str:
     return " ".join(str(value or "").replace("\u00a0", " ").split()).strip().casefold()
 
 
+COUNTRY_PROFILES = (
+    {
+        "display": "Deutschland",
+        "names": {"deutschland", "germany", "de", "deu"},
+        "values": {"de", "deu"},
+        "labels": ("Deutschland", "Germany", "DE"),
+    },
+    {
+        "display": "Italien",
+        "names": {"italien", "italy", "it", "ita"},
+        "values": {"it", "ita"},
+        "labels": ("Italien", "Italy", "IT"),
+    },
+)
+
+
+def country_profile(country) -> dict:
+    key = normalize_text(country)
+    for profile in COUNTRY_PROFILES:
+        if key in profile["names"]:
+            return profile
+    display = str(country or "Deutschland").strip()
+    return {
+        "display": display,
+        "names": {key},
+        "values": {key},
+        "labels": (display,),
+    }
+
+
+def country_display_name(country) -> str:
+    return country_profile(country)["display"]
+
+
 def normalize_address_text(value) -> str:
     text = normalize_text(value).replace("ß", "ss")
     text = text.replace("straße", "strasse")
@@ -570,10 +604,21 @@ def _selected_country_text(loc: Locator) -> str:
         return ""
 
 
-def _set_native_country(page: Page, country: Locator, logger) -> bool:
-    target_names = {"deutschland", "germany", "de"}
-    current = normalize_text(_selected_country_text(country))
-    if current in target_names:
+def _selected_country_value(loc: Locator) -> str:
+    try:
+        return loc.input_value()
+    except Exception:
+        return ""
+
+
+def _country_selected(country: Locator, profile: dict) -> bool:
+    text = normalize_text(_selected_country_text(country))
+    value = normalize_text(_selected_country_value(country))
+    return text in profile["names"] or value in profile["values"]
+
+
+def _set_native_country(page: Page, country: Locator, logger, profile: dict) -> bool:
+    if _country_selected(country, profile):
         return True
 
     try:
@@ -593,7 +638,7 @@ def _set_native_country(page: Page, country: Locator, logger) -> bool:
             continue
         text_norm = normalize_text(option.get("text"))
         value_norm = normalize_text(option.get("value"))
-        if text_norm in target_names or value_norm in {"de", "deu"}:
+        if text_norm in profile["names"] or value_norm in profile["values"]:
             chosen = option
             break
 
@@ -603,27 +648,26 @@ def _set_native_country(page: Page, country: Locator, logger) -> bool:
         except Exception as exc:
             logger.warning("could not select country by value %r: %s", chosen["value"], exc)
 
-    if chosen is None or not (
-        normalize_text(_selected_country_text(country)) in target_names
-        or normalize_text(_selected_country_text(country)) == "germany"
-    ):
-        for label in ("Deutschland", "Germany", "DE"):
+    if chosen is None or not _country_selected(country, profile):
+        for label in profile["labels"]:
             try:
                 country.select_option(label=label)
                 page.wait_for_timeout(200)
-                if normalize_text(_selected_country_text(country)) in target_names:
+                if _country_selected(country, profile):
                     break
             except Exception:
                 pass
 
     page.wait_for_timeout(300)
-    return normalize_text(_selected_country_text(country)) in target_names
+    return _country_selected(country, profile)
 
 
-def set_country_germany(page: Page, form: AddressForm, logger) -> bool:
+def set_country(page: Page, form: AddressForm, country_name, logger) -> bool:
+    profile = country_profile(country_name)
+    display = profile["display"]
     country = form.country or find_visible(page, COUNTRY_SELECTORS, 1000, form.scope)
     if country is None:
-        logger.warning("country control not found; assuming the shop default is Germany")
+        logger.warning("country control not found; assuming the shop default is %s", display)
         return False
 
     try:
@@ -632,37 +676,41 @@ def set_country_germany(page: Page, form: AddressForm, logger) -> bool:
         tag = ""
 
     if tag == "select":
-        if _set_native_country(page, country, logger):
-            logger.info("country set to Deutschland")
+        if _set_native_country(page, country, logger, profile):
+            logger.info("country set to %s", display)
             return True
-        raise AddressEntryError("could not set country to Deutschland")
+        raise AddressEntryError(f"could not set country to {display}")
 
     mouse_click_locator(page, country, logger)
     clear_input(page, country, click=False)
-    page.keyboard.type("Deutschland", delay=80)
+    page.keyboard.type(display, delay=80)
     page.wait_for_timeout(600)
 
-    handle = find_suggestion(page, country, "Deutschland", 2500, DEFAULT_SUGGESTION_SELECTORS)
+    handle = find_suggestion(page, country, display, 2500, DEFAULT_SUGGESTION_SELECTORS)
     if handle is not None:
         mouse_click_handle(page, handle, logger)
         page.wait_for_timeout(400)
 
     value = normalize_text(read_value(country) or _selected_country_text(country))
-    if value in {"deutschland", "germany", "de", "deu"} or "deutschland" in value:
-        logger.info("country set to Deutschland")
+    if value in profile["names"] or value in profile["values"] or normalize_text(display) in value:
+        logger.info("country set to %s", display)
         return True
 
     try:
-        country.fill("Deutschland")
+        country.fill(display)
         page.wait_for_timeout(300)
         value = normalize_text(read_value(country) or _selected_country_text(country))
-        if "deutschland" in value or value in {"de", "deu"}:
-            logger.info("country set to Deutschland")
+        if value in profile["names"] or value in profile["values"] or normalize_text(display) in value:
+            logger.info("country set to %s", display)
             return True
     except Exception:
         pass
 
-    raise AddressEntryError("could not confirm country = Deutschland")
+    raise AddressEntryError(f"could not confirm country = {display}")
+
+
+def set_country_germany(page: Page, form: AddressForm, logger) -> bool:
+    return set_country(page, form, "Deutschland", logger)
 
 
 def wait_for_city_autofill(
@@ -952,13 +1000,15 @@ def run_address_scenario(
     options: AddressScenarioOptions,
     logger,
     form: Optional[AddressForm] = None,
+    country: Optional[str] = None,
 ) -> dict:
     if form is None:
         form = wait_for_address_form(page, options.form_timeout_ms)
     if form is None:
         raise AddressEntryError("checkout address form not found")
 
-    country_confirmed = set_country_germany(page, form, logger)
+    target_country = country or address.get("country") or "Deutschland"
+    country_confirmed = set_country(page, form, target_country, logger)
 
     refreshed = wait_for_address_form(page, 15000)
     if refreshed is not None:
@@ -1059,7 +1109,7 @@ def run_address_scenario(
         compliance_errors.append("street QWFV suggestion not confirmed")
 
     return {
-        "country": "Deutschland",
+        "country": country_display_name(target_country),
         "country_confirmed": country_confirmed,
         "country_source": "control" if country_confirmed else "assumed",
         "postcode_value": postcode_value,
