@@ -17,12 +17,20 @@ CART_URL_RE = re.compile(r"(cart|warenkorb|basket)", re.IGNORECASE)
 PRODUCT_DISCOVERY_TIMEOUT_MS = 10000
 ADD_BUTTON_TIMEOUT_MS = 10000
 
+START_URL_OVERRIDES = {
+    "abo.haz.de": "https://abo.haz.de/vorsorgeordner",
+}
+
 COOKIE_TEXTS = (
+    "alle cookie akzeptieren",
+    "alle cookies akzeptieren",
     "alle akzeptieren",
+    "alle zulassen",
     "akzeptieren",
     "zustimmen",
     "einverstanden",
     "verstanden",
+    "accept all cookies",
     "accept all",
     "accept",
     "i agree",
@@ -35,9 +43,15 @@ COOKIE_TEXTS = (
 )
 
 ADD_TO_CART_SELECTORS = (
+    "form#product_addtocart_form #product-addtocart-button",
+    "form#product_addtocart_form button.tocart",
+    "form#product_addtocart_form .action.tocart",
+    "form#product_addtocart_form button[type='submit']",
     "#product-addtocart-button",
     "button.tocart",
     ".action.tocart",
+    "#order_btn",
+    "input#order_btn_mobile",
     "button[name='add']",
     "input[name='add']",
     "[data-action='add-to-cart']",
@@ -57,6 +71,8 @@ ADD_TO_CART_TEXTS = (
     "jetzt kaufen",
     "kaufen",
     "buy now",
+    "jetzt bestellen",
+    "bestellen",
 )
 
 SHOP_LISTING_SELECTORS = (
@@ -64,7 +80,13 @@ SHOP_LISTING_SELECTORS = (
     "a[href*='/products']",
     "a[href*='/shop']",
     "a[href*='/kategorie']",
+    "a[href*='/kategorien']",
     "a[href*='/collections']",
+    "a[href*='/produktart']",
+    "a[href*='/abos/']",
+    "a[href*='/sortiment']",
+    "a[href*='/kollektion']",
+    "a[href*='/alle-']",
 )
 
 SHOP_LISTING_TEXTS = (
@@ -73,6 +95,15 @@ SHOP_LISTING_TEXTS = (
     "products",
     "shop",
     "kategorie",
+    "kategorien",
+    "angebote entdecken",
+    "alle angebote",
+    "abos",
+    "abonnements",
+    "sortiment",
+    "kollektion",
+    "alle artikel",
+    "artikel",
 )
 
 PRODUCT_LINK_SELECTORS = (
@@ -81,8 +112,15 @@ PRODUCT_LINK_SELECTORS = (
     ".product-item-info a",
     ".product-item-photo",
     "li.product a",
-    ".product-name",
+    ".product-name a",
+    ".product-shop a",
+    "a.product-image",
+    "a[class*='product-image']",
+    "a.product-item",
+    "a[class*='product-item']",
     "a.product-image-link",
+    "a.action.todetails",
+    "a[class*='todetails']",
     ".product-card a",
     "[class*='product-card'] a",
     "[class*='product-box'] a",
@@ -91,6 +129,14 @@ PRODUCT_LINK_SELECTORS = (
     "main a[href*='/product']",
     "a[href*='/p/']",
     "a[href*='/artikel/']",
+)
+
+PRODUCT_LINK_TEXTS = (
+    "zum angebot",
+    "angebot ansehen",
+    "details ansehen",
+    "produkt ansehen",
+    "mehr erfahren",
 )
 
 CART_LINK_SELECTORS = (
@@ -162,6 +208,15 @@ SKIP_LINK_RE = re.compile(
     r"(cart|checkout|kasse|login|anmelden|account|konto|wishlist|merkliste|"
     r"compare|vergleich|search|suche|newsletter|datenschutz|privacy|agb|terms|"
     r"impressum|kontakt|contact|mailto:|tel:|javascript:)",
+    re.IGNORECASE,
+)
+
+GENERIC_LINK_RE = re.compile(
+    r"(cart|checkout|kasse|login|anmelden|account|konto|wishlist|merkliste|"
+    r"compare|vergleich|search|suche|newsletter|datenschutz|privacy|agb|terms|"
+    r"impressum|kontakt|contact|mailto:|tel:|javascript:|versand|lieferung|"
+    r"zahlung|widerruf|faq|about|ueber-uns|über-uns|blog|news|presse|"
+    r"karriere|jobs|service|sitemap|cookie|home|startseite|index\.html)",
     re.IGNORECASE,
 )
 
@@ -542,6 +597,23 @@ def open_shop(page: Page, web: str, options: CheckoutOptions, logger) -> tuple[s
     return page.url, platform, markers
 
 
+def _find_direct_add_link(page: Page) -> Optional[Locator]:
+    for selector in (
+        "a[href*='/checkout/cart/add']",
+        "a[href*='cart/add/product']",
+        "a[href*='/cart/add/']",
+    ):
+        try:
+            locator = page.locator(selector)
+            for index in range(min(locator.count(), 20)):
+                candidate = locator.nth(index)
+                if _is_visible(candidate):
+                    return candidate
+        except Exception:
+            pass
+    return None
+
+
 def _find_add_button(page: Page, require_enabled: bool = True) -> Optional[Locator]:
     for selector in ADD_TO_CART_SELECTORS:
         try:
@@ -611,11 +683,106 @@ def _find_product_link(page: Page) -> Optional[Locator]:
                 return candidate
     except Exception:
         pass
+
+    try:
+        locator = page.locator("a[href]")
+        for index in range(min(locator.count(), 300)):
+            candidate = locator.nth(index)
+            if not _is_visible(candidate):
+                continue
+            if not _text_matches(_text_of(candidate), PRODUCT_LINK_TEXTS):
+                continue
+            if _looks_like_product_link(candidate, page.url):
+                return candidate
+    except Exception:
+        pass
     return None
 
 
+def _open_listing_href(page: Page, href: str, options: CheckoutOptions, logger) -> bool:
+    if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+        return False
+    target_url = urljoin(page.url, href)
+    target = urlsplit(target_url)
+    if target.scheme not in {"http", "https"} or not host_matches(target_url, page.url):
+        return False
+    target_url = target._replace(fragment="").geturl()
+    if target_url == urlsplit(page.url)._replace(fragment="").geturl():
+        return False
+    try:
+        page.goto(
+            target_url,
+            wait_until="domcontentloaded",
+            timeout=options.navigation_timeout_ms,
+        )
+        page.wait_for_timeout(1200)
+        dismiss_overlays(page, logger)
+        logger.info("opened shop listing: %s", target_url)
+        return True
+    except Exception as exc:
+        logger.debug("could not open shop listing %s: %s", target_url, exc)
+        return False
+
+
+def _generic_listing_candidates(page: Page) -> list[str]:
+    try:
+        items = page.evaluate(
+            """
+            () => Array.from(document.querySelectorAll('a[href]')).map((a) => {
+              const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+              const vis = !!(a.offsetWidth || a.offsetHeight || a.getClientRects().length);
+              const parent = a.parentElement;
+              return {
+                href: a.getAttribute('href') || '',
+                text: norm(a.innerText || a.textContent || ''),
+                cls: a.getAttribute('class') || '',
+                parent_cls: parent ? (parent.getAttribute('class') || '') : '',
+                in_nav: !!(a.closest('nav, header, [role=navigation]')),
+                visible: vis,
+              };
+            })
+            """
+        )
+    except Exception:
+        return []
+
+    scored = []
+    seen = set()
+    for item in items or []:
+        if not item.get("visible"):
+            continue
+        href = item.get("href") or ""
+        if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        absolute = urljoin(page.url, href)
+        if not host_matches(absolute, page.url):
+            continue
+        path = urlsplit(absolute).path or ""
+        if len(path) <= 1 or GENERIC_LINK_RE.search(path):
+            continue
+        key = absolute.split("#", 1)[0]
+        if key in seen:
+            continue
+        seen.add(key)
+        score = 0
+        if item.get("in_nav"):
+            score += 3
+        if path.endswith(".html"):
+            score += 2
+        classes = (str(item.get("cls") or "") + " " + str(item.get("parent_cls") or "")).lower()
+        if any(word in classes for word in ("nav", "menu", "category", "kategorie")):
+            score += 2
+        text = str(item.get("text") or "")
+        if 0 < len(text) <= 40:
+            score += 1
+        if score <= 0:
+            continue
+        scored.append((score, absolute))
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [href for _, href in scored[:5]]
+
+
 def _open_shop_listing(page: Page, options: CheckoutOptions, logger) -> bool:
-    current = urlsplit(page.url)
     for selector in SHOP_LISTING_SELECTORS:
         try:
             locator = page.locator(selector)
@@ -624,28 +791,30 @@ def _open_shop_listing(page: Page, options: CheckoutOptions, logger) -> bool:
                 if not _is_visible(candidate):
                     continue
                 href = candidate.get_attribute("href") or ""
-                if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
-                    continue
-                target = urlsplit(urljoin(page.url, href))
-                if target.scheme not in {"http", "https"} or target.netloc != current.netloc:
-                    continue
-                target_url = target._replace(fragment="").geturl()
-                if target_url == current._replace(fragment="").geturl():
-                    continue
-                try:
-                    page.goto(
-                        target_url,
-                        wait_until="domcontentloaded",
-                        timeout=options.navigation_timeout_ms,
-                    )
-                    page.wait_for_timeout(1200)
-                    dismiss_overlays(page, logger)
-                    logger.info("opened shop listing: %s", target_url)
+                if _open_listing_href(page, href, options, logger):
                     return True
-                except Exception as exc:
-                    logger.debug("could not open shop listing %s: %s", target_url, exc)
         except Exception:
             pass
+
+    try:
+        locator = page.locator("a[href]")
+        for index in range(min(locator.count(), 300)):
+            candidate = locator.nth(index)
+            if not _is_visible(candidate):
+                continue
+            if not _text_matches(_text_of(candidate), SHOP_LISTING_TEXTS):
+                continue
+            href = candidate.get_attribute("href") or ""
+            if _open_listing_href(page, href, options, logger):
+                return True
+    except Exception:
+        pass
+
+    for target in _generic_listing_candidates(page):
+        if not _open_listing_href(page, target, options, logger):
+            continue
+        if wait_for_product_link(page, 3000) is not None:
+            return True
     return False
 
 
@@ -809,8 +978,45 @@ def _shopware_cart_signal(page: Page) -> bool:
     return False
 
 
+def _cart_link_count_signal(page: Page) -> bool:
+    selectors = (
+        "a[href*='/checkout/cart']",
+        "a[href*='/cart']",
+        "a.showcart",
+        "[data-block='minicart'] a",
+    )
+    for selector in selectors:
+        try:
+            locator = page.locator(selector)
+            for index in range(min(locator.count(), 20)):
+                candidate = locator.nth(index)
+                if not _is_visible(candidate, require_enabled=False):
+                    continue
+                text = _text_of(candidate)
+                match = re.search(r"\b(\d{1,4})\b", text)
+                if match and int(match.group(1)) > 0:
+                    return True
+        except Exception:
+            pass
+
+    for selector in (
+        ".minicart-items .item",
+        ".block-minicart .items .item",
+        ".cart-items .item",
+        "[data-cart-item]",
+    ):
+        try:
+            if page.locator(selector).count() > 0:
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def _cart_dom_signal(page: Page) -> bool:
     if _shopware_cart_signal(page):
+        return True
+    if _cart_link_count_signal(page):
         return True
 
     markers = (
@@ -836,6 +1042,45 @@ def _cart_dom_signal(page: Page) -> bool:
     return False
 
 
+CART_ITEM_SELECTORS = (
+    "#shopping-cart-table tbody tr",
+    ".cart.item",
+    ".cart-item",
+    "tr.item-info",
+    "[data-cart-item]",
+    ".cart.table-wrapper tbody tr",
+    ".block-minicart .items .item",
+    ".minicart-items .item",
+)
+
+
+def cart_page_has_items(page: Page) -> bool:
+    state = cart_state(page)
+    if state.get("found") and (
+        int(state.get("count") or 0) > 0 or int(state.get("items") or 0) > 0
+    ):
+        return True
+    if _cart_dom_signal(page):
+        return True
+    for selector in CART_ITEM_SELECTORS:
+        try:
+            if page.locator(selector).count() > 0:
+                return True
+        except Exception:
+            pass
+    try:
+        text = address_entry.normalize_text(page.locator("body").inner_text(timeout=2000))
+    except Exception:
+        text = ""
+    if re.search(
+        r"(warenkorb ist leer|cart is empty|ihr warenkorb ist leer)",
+        text,
+        re.IGNORECASE,
+    ):
+        return False
+    return False
+
+
 def wait_for_cart_update(page: Page, timeout_ms: int) -> bool:
     deadline = time.monotonic() + max(0, timeout_ms) / 1000.0
     while True:
@@ -851,10 +1096,100 @@ def wait_for_cart_update(page: Page, timeout_ms: int) -> bool:
         page.wait_for_timeout(400)
 
 
+def _submit_add_form(page: Page, logger) -> bool:
+    for selector in (
+        "form#product_addtocart_form[action*='cart/add']",
+        "form[action*='cart/add']",
+        "form[action*='checkout/cart/add']",
+    ):
+        try:
+            forms = page.locator(selector)
+            for index in range(min(forms.count(), 5)):
+                form = forms.nth(index)
+                try:
+                    form.evaluate("el => el.submit()")
+                except Exception:
+                    continue
+                page.wait_for_timeout(1500)
+                logger.info("submitted product form directly")
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _blocking_loader_visible(page: Page) -> bool:
+    for selector in (
+        ".bodyLoader",
+        ".loaderBox",
+        ".loading-mask",
+        ".preloader",
+        ".page-loader",
+    ):
+        try:
+            locator = page.locator(selector)
+            for index in range(min(locator.count(), 5)):
+                if _is_visible(locator.nth(index), require_enabled=False):
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+def _at_checkout(page: Page) -> bool:
+    url = page.url if isinstance(page.url, str) else ""
+    return bool(CHECKOUT_RE.search(url)) and not bool(CHECKOUT_CART_RE.search(url))
+
+
+def _confirm_cart(page: Page, options: CheckoutOptions, logger) -> bool:
+    if wait_for_cart_update(page, options.cart_timeout_ms):
+        return True
+    if _at_checkout(page):
+        return False
+    parts = urlsplit(page.url)
+    if not parts.scheme or not parts.netloc:
+        return False
+    cart_url = f"{parts.scheme}://{parts.netloc}/checkout/cart/"
+    try:
+        page.goto(
+            cart_url,
+            wait_until="domcontentloaded",
+            timeout=options.navigation_timeout_ms,
+        )
+        page.wait_for_timeout(1500)
+        dismiss_overlays(page, logger)
+        if cart_page_has_items(page):
+            logger.info("cart confirmed on the cart page")
+            return True
+    except Exception as exc:
+        logger.debug("cart page verification failed: %s", exc)
+    return False
+
+
+def _on_shop_home(page: Page) -> bool:
+    path = urlsplit(page.url).path.strip("/").lower()
+    return path in ("", "index.php", "de", "en", "home")
+
+
+def _has_product_form(page: Page) -> bool:
+    return bool(
+        page.query_selector(
+            "form#product_addtocart_form, form[action*='cart/add'], "
+            "#product-addtocart-button"
+        )
+    )
+
+
 def add_product_to_cart(
     page: Page, options: CheckoutOptions, logger
 ) -> bool:
     dismiss_overlays(page, logger)
+
+    if _on_shop_home(page) and not _has_product_form(page):
+        home_product = _find_product_link(page)
+        if home_product is not None:
+            logger.info("opening product page from the shop home")
+            _navigate_product(page, home_product, options, logger)
 
     add_button = _find_add_button(page, require_enabled=True)
     if add_button is None:
@@ -864,6 +1199,8 @@ def add_product_to_cart(
         if product_link is None and _search_for_product(page, options, logger):
             product_link = wait_for_product_link(page, 5000)
         if product_link is None:
+            if _submit_add_form(page, logger):
+                return _confirm_cart(page, options, logger)
             raise CheckoutError("no product link found on the shop page")
         _navigate_product(page, product_link, options, logger)
 
@@ -877,16 +1214,21 @@ def add_product_to_cart(
                 choose_required_options(page, logger)
                 add_button = wait_for_add_button(page, 5000)
         if add_button is None:
+            if _submit_add_form(page, logger):
+                return _confirm_cart(page, options, logger)
             raise CheckoutError("add-to-cart button not found on the product page")
 
     confirmed = False
+    follow_up_clicked = False
     for attempt in range(2):
+        before_url = page.url
+        clicked_text = _text_of(add_button) if add_button is not None else ""
         if attempt == 0:
             try:
                 address_entry.mouse_click_locator(page, add_button, logger)
             except Exception:
                 try:
-                    add_button.click(timeout=5000)
+                    add_button.click(timeout=5000, force=True)
                 except Exception:
                     pass
         else:
@@ -907,7 +1249,7 @@ def add_product_to_cart(
                     address_entry.mouse_click_locator(page, add_button, logger)
                 except Exception:
                     try:
-                        add_button.click(timeout=5000)
+                        add_button.click(timeout=5000, force=True)
                     except Exception as exc:
                         logger.debug("add-to-cart retry click failed: %s", exc)
             else:
@@ -916,7 +1258,7 @@ def add_product_to_cart(
                     break
                 add_button = refreshed
                 try:
-                    add_button.click(timeout=5000)
+                    add_button.click(timeout=5000, force=True)
                 except Exception as exc:
                     logger.debug("add-to-cart retry click failed: %s", exc)
 
@@ -925,17 +1267,80 @@ def add_product_to_cart(
         if confirmed:
             logger.info("product added to cart")
             break
+
+        if not follow_up_clicked:
+            choose_required_options(page, logger)
+            follow_up = _find_direct_add_link(page)
+            if follow_up is None:
+                follow_up = _find_add_button(page, require_enabled=True)
+            if follow_up is not None:
+                follow_text = _text_of(follow_up)
+                if page.url != before_url or follow_text != clicked_text:
+                    logger.info("trying follow-up add button: %s", follow_text)
+                    try:
+                        address_entry.mouse_click_locator(page, follow_up, logger)
+                    except Exception:
+                        try:
+                            follow_up.click(timeout=5000, force=True)
+                        except Exception as exc:
+                            logger.debug("follow-up add click failed: %s", exc)
+                    follow_up_clicked = True
+                    add_button = follow_up
+                    page.wait_for_timeout(800)
+                    confirmed = wait_for_cart_update(page, options.cart_timeout_ms)
+                    if confirmed:
+                        logger.info("product added to cart after follow-up click")
+                        break
+
+        if not confirmed and _blocking_loader_visible(page) and add_button is not None:
+            try:
+                add_button.evaluate("el => el.click()")
+                page.wait_for_timeout(1500)
+                confirmed = wait_for_cart_update(page, options.cart_timeout_ms)
+                if confirmed:
+                    logger.info("product added to cart via scripted click")
+                    break
+            except Exception as exc:
+                logger.debug("scripted add click failed: %s", exc)
+
         logger.warning(
             "cart update was not confirmed after add attempt %d/2", attempt + 1
         )
+
+    if not confirmed:
+        confirmed = _confirm_cart(page, options, logger)
 
     dismiss_overlays(page, logger)
     return confirmed
 
 
+def _same_shop_host(first: str, second: str) -> bool:
+    def normalize(host: str) -> str:
+        return host.lower().removeprefix("www.")
+
+    return bool(first and second and normalize(first) == normalize(second))
+
+
+def _shop_origin(page: Page, base_url: Optional[str] = None) -> str:
+    current = urlsplit(page.url)
+    if base_url:
+        parts = urlsplit(base_url)
+        if parts.scheme and parts.netloc:
+            if _same_shop_host(current.netloc, parts.netloc):
+                return f"{current.scheme}://{current.netloc}"
+            return f"{parts.scheme}://{parts.netloc}"
+    return f"{current.scheme}://{current.netloc}"
+
+
 def go_to_cart(
-    page: Page, options: CheckoutOptions, logger, platform: Optional[str] = None
+    page: Page,
+    options: CheckoutOptions,
+    logger,
+    platform: Optional[str] = None,
+    base_url: Optional[str] = None,
 ) -> str:
+    origin = _shop_origin(page, base_url)
+    origin_host = urlsplit(origin).netloc
     cart_link = find_text_element(
         page, CART_LINK_TEXTS, CART_LINK_SELECTORS, timeout_ms=1000
     )
@@ -947,25 +1352,47 @@ def go_to_cart(
                 "domcontentloaded", timeout=options.navigation_timeout_ms
             )
             page.wait_for_timeout(800)
-            cart_reached = bool(CART_URL_RE.search(page.url))
+            cart_reached = bool(CART_URL_RE.search(page.url)) and (
+                urlsplit(page.url).netloc == origin_host
+            )
         except Exception:
             cart_reached = False
 
     if not cart_reached:
-        parts = urlsplit(page.url)
-        cart_path = "/checkout/cart" if platform == "shopware" else "/checkout/cart/"
-        cart_url = f"{parts.scheme}://{parts.netloc}{cart_path}"
-        logger.info("opening cart directly: %s", cart_url)
-        page.goto(cart_url, wait_until="domcontentloaded", timeout=options.navigation_timeout_ms)
-        page.wait_for_timeout(1500)
+        if platform == "shopware":
+            cart_paths = ("/checkout/cart",)
+        else:
+            cart_paths = ("/checkout/cart/", "/checkout/cart/index/")
+        for cart_path in cart_paths:
+            cart_url = f"{origin}{cart_path}"
+            logger.info("opening cart directly: %s", cart_url)
+            try:
+                response = page.goto(
+                    cart_url,
+                    wait_until="domcontentloaded",
+                    timeout=options.navigation_timeout_ms,
+                )
+                page.wait_for_timeout(1200)
+                if response is not None and response.status >= 400:
+                    continue
+                if CART_URL_RE.search(page.url):
+                    break
+            except Exception as exc:
+                logger.debug("direct cart navigation failed: %s", exc)
 
     dismiss_overlays(page, logger)
     return page.url
 
 
 def go_to_checkout(
-    page: Page, options: CheckoutOptions, logger, platform: Optional[str] = None
+    page: Page,
+    options: CheckoutOptions,
+    logger,
+    platform: Optional[str] = None,
+    base_url: Optional[str] = None,
 ) -> str:
+    origin = _shop_origin(page, base_url)
+    origin_host = urlsplit(origin).netloc
     checkout_button = find_text_element(
         page, CHECKOUT_BUTTON_TEXTS, CHECKOUT_BUTTON_SELECTORS, timeout_ms=6000
     )
@@ -995,19 +1422,37 @@ def go_to_checkout(
         except Exception as exc:
             logger.warning("checkout click failed: %s", exc)
 
-    if not CHECKOUT_RE.search(page.url) or CHECKOUT_CART_RE.search(page.url):
-        parts = urlsplit(page.url)
-        checkout_path = (
-            "/checkout/confirm" if platform == "shopware" else "/checkout/#shipping"
-        )
-        checkout_url = f"{parts.scheme}://{parts.netloc}{checkout_path}"
-        logger.info("opening checkout directly: %s", checkout_url)
-        page.goto(
-            checkout_url,
-            wait_until="domcontentloaded",
-            timeout=options.navigation_timeout_ms,
-        )
-        page.wait_for_timeout(1200)
+    at_checkout = (
+        bool(CHECKOUT_RE.search(page.url))
+        and not bool(CHECKOUT_CART_RE.search(page.url))
+        and urlsplit(page.url).netloc == origin_host
+    )
+    if not at_checkout:
+        if platform == "shopware":
+            checkout_paths = ("/checkout/confirm",)
+        else:
+            checkout_paths = (
+                "/checkout/onepage/",
+                "/onestepcheckout/",
+                "/checkout/",
+                "/checkout/#shipping",
+            )
+        for checkout_path in checkout_paths:
+            checkout_url = f"{origin}{checkout_path}"
+            logger.info("opening checkout directly: %s", checkout_url)
+            try:
+                response = page.goto(
+                    checkout_url,
+                    wait_until="domcontentloaded",
+                    timeout=options.navigation_timeout_ms,
+                )
+                page.wait_for_timeout(1500)
+                if response is not None and response.status >= 400:
+                    continue
+                if CHECKOUT_RE.search(page.url) and not CHECKOUT_CART_RE.search(page.url):
+                    break
+            except Exception as exc:
+                logger.debug("direct checkout navigation failed: %s", exc)
 
     dismiss_overlays(page, logger)
     return page.url
@@ -1080,13 +1525,17 @@ def reach_checkout(
     options: CheckoutOptions,
     logger,
 ) -> CheckoutPreparation:
-    _, platform, markers = open_shop(page, company_row.get("web"), options, logger)
+    company_name = (company_row.get("company_name") or "").lower()
+    shop_web = START_URL_OVERRIDES.get(company_name) or company_row.get("web") or ""
+    base_url = normalize_url(shop_web) if shop_web else None
+    _, platform, markers = open_shop(page, shop_web, options, logger)
     if is_unsupported_platform(platform):
         logger.warning("shop platform is %s, not Magento; skipping", platform)
         raise UnsupportedPlatformError(platform, markers)
     cart_confirmed = add_product_to_cart(page, options, logger)
-    go_to_cart(page, options, logger, platform=platform)
-    go_to_checkout(page, options, logger, platform=platform)
+    if not _at_checkout(page):
+        go_to_cart(page, options, logger, platform=platform, base_url=base_url)
+    go_to_checkout(page, options, logger, platform=platform, base_url=base_url)
     form = advance_to_address_form(page, company_row, options, logger)
 
     address_entry.scroll_into_view(page, form.postcode)

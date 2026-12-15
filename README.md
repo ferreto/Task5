@@ -64,6 +64,8 @@ extensions. The browser is always headed.
 | `web_service.py` | Standalone upload/media/API web service |
 | `import_companies.py` | CSV importer/upsert for the `companies` table |
 | `companies.csv` | Sample companies with complete addresses |
+| `companies_batch.csv` | Task 5 batch input used for the 10-company run |
+| `scripts/patch_qwfv_extension.py` | Applies the QWFV site-config patch to the unpacked extension |
 | `impressum.py` | Page fetching/text extraction/DeepSeek client |
 | `video_client.py` | Upload/download client |
 | `config.py` | `.env` loading and path helpers |
@@ -96,6 +98,16 @@ Test-Path extensions\qwfv-integration-chrome-extension-1.0.0\manifest.json
 ```
 
 The last command must print `True`.
+
+Apply the QWFV site-config patch to the unpacked extension:
+
+```powershell
+python scripts\patch_qwfv_extension.py
+```
+
+The script keeps the original bundle as `content.bundle.js.orig` and is safe to
+re-run. It adds the field mappings used by the Magento 1/custom checkouts. Use
+`--extension-dir PATH` if the extension was unpacked elsewhere.
 
 ### 3. Configuration
 
