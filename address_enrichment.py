@@ -32,6 +32,7 @@ class AddressResult:
     source: str
     address: dict[str, str]
     status: Optional[int]
+    country: str = "Germany"
     impressum_url: Optional[str] = None
     postal_address: Optional[str] = None
     raw_json: Any = None
@@ -129,6 +130,7 @@ def extract_company_address(web, company_name, api_key, model, logger):
 
 def ensure_company_address(conn, row, api_key, model, logger) -> AddressResult:
     current = {name: _clean(row.get(name)) for name in ADDRESS_FIELDS}
+    country = _clean(row.get("country")) or "Germany"
     missing = missing_address_fields(row)
     if not missing:
         return AddressResult(
@@ -136,6 +138,7 @@ def ensure_company_address(conn, row, api_key, model, logger) -> AddressResult:
             source="db",
             address=current,
             status=row.get("status"),
+            country=country,
         )
 
     company_name = row.get("company_name") or f"company#{row.get('id')}"
@@ -157,6 +160,7 @@ def ensure_company_address(conn, row, api_key, model, logger) -> AddressResult:
             source="none",
             address=current,
             status=int(CompanyStatus.ADDRESS_INCOMPLETE),
+            country=country,
             error=str(exc),
         )
 
@@ -196,6 +200,7 @@ def ensure_company_address(conn, row, api_key, model, logger) -> AddressResult:
         source="impressum",
         address=merged,
         status=int(status),
+        country=country,
         impressum_url=extraction.impressum_url,
         postal_address=extraction.postal_address,
         raw_json=extraction.raw_json,

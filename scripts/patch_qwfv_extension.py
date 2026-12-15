@@ -46,6 +46,17 @@ QWFV_SITE_CONFIGS = (
     'countryUseSelectValue:!0,minChars:3,thirdPartyService:!0,'
     'continueAfterFirstError:!1,showConfirmationDialog:0,'
     'checkAddressIfFocusLost:!1,onError:function(e){console.log(e)}}]);'
+    'if(t.indexOf("50-ml.de/checkout")>=0)return e.abrupt("return",[{'
+    'button:".checkout-nav-main button.btn-primary",addresses:[{'
+    'street:"#shipping #shipping-street-0:not(#checkout-shipping-address-dialog #shipping-street-0)",'
+    'city:"#shipping #shipping-city:not(#checkout-shipping-address-dialog #shipping-city)",'
+    'postalcode:"#shipping #shipping-postcode:not(#checkout-shipping-address-dialog #shipping-postcode)",'
+    'region:"#shipping #shipping-region:not(#checkout-shipping-address-dialog #shipping-region)",'
+    'country:"#shipping #shipping-country_id:not(#checkout-shipping-address-dialog #shipping-country_id)"}],'
+    'triggerElement:"#billing-as-shipping",countryFormat:"iso2",'
+    'countryUseSelectValue:!0,minChars:3,thirdPartyService:!0,'
+    'continueAfterFirstError:!1,showConfirmationDialog:0,'
+    'checkAddressIfFocusLost:!1,onError:function(e){console.log(e)}}]);'
 )
 
 REPLACEMENT = (

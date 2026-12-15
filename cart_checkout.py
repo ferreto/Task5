@@ -1,3 +1,4 @@
+import json
 import re
 import time
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ ADD_BUTTON_TIMEOUT_MS = 10000
 
 START_URL_OVERRIDES = {
     "abo.haz.de": "https://abo.haz.de/vorsorgeordner",
+    "50-ml.de": "https://50-ml.de/st-barth-tonico-al-melone",
 }
 
 COOKIE_TEXTS = (
@@ -513,6 +515,27 @@ def _dismiss_age_gate(page: Page, logger) -> bool:
     return False
 
 
+def _remove_marketing_dialogs(page: Page) -> None:
+    try:
+        page.evaluate(
+            """() => {
+                document.querySelectorAll(
+                    "[data-kl-scroll-locking-modal='true'], [data-klaviyo-form], [id^='klaviyo']"
+                ).forEach(el => el.remove());
+                document.querySelectorAll("[role='dialog'][aria-modal='true']").forEach(el => {
+                    const text = (el.innerText || '').toLowerCase();
+                    if (text.includes('newsletter') || el.querySelector("input[type='email']")) {
+                        el.remove();
+                    }
+                });
+                document.body.style.overflow = '';
+                document.documentElement.style.overflow = '';
+            }"""
+        )
+    except Exception:
+        pass
+
+
 def dismiss_overlays(page: Page, logger, rounds: int = 3) -> None:
     button_selectors = (
         "button",
@@ -521,6 +544,7 @@ def dismiss_overlays(page: Page, logger, rounds: int = 3) -> None:
         "input[type='button']",
         "[role='button']",
     )
+    _remove_marketing_dialogs(page)
     for _ in range(rounds):
         confirmed_age = _dismiss_age_gate(page, logger)
         clicked = click_text_element(
@@ -534,6 +558,7 @@ def dismiss_overlays(page: Page, logger, rounds: int = 3) -> None:
                 pass
             break
         page.wait_for_timeout(400)
+    _remove_marketing_dialogs(page)
 
 
 def detect_platform(page: Page) -> tuple[str, list[str]]:
@@ -877,7 +902,57 @@ def _search_for_product(page: Page, options: CheckoutOptions, logger) -> bool:
         return False
 
 
+def _radio_label(page: Page, radio: Locator) -> Optional[Locator]:
+    radio_id = radio.get_attribute("id") or ""
+    if radio_id:
+        try:
+            label = page.locator(f"label[for={json.dumps(radio_id)}]").first
+            if label.count() and _is_visible(label):
+                return label
+        except Exception:
+            pass
+    try:
+        label = radio.locator("xpath=ancestor::label[1]").first
+        if label.count() and _is_visible(label):
+            return label
+    except Exception:
+        pass
+    return None
+
+
+def _select_radio(page: Page, radio: Locator, logger) -> bool:
+    try:
+        if not radio.is_enabled():
+            return False
+    except Exception:
+        pass
+    label = _radio_label(page, radio)
+    if label is not None:
+        try:
+            label.click(timeout=3000)
+            page.wait_for_timeout(100)
+            if radio.is_checked():
+                return True
+        except Exception as exc:
+            logger.debug("radio label click failed: %s", exc)
+    if _is_visible(radio):
+        try:
+            radio.click(timeout=3000)
+            page.wait_for_timeout(100)
+            if radio.is_checked():
+                return True
+        except Exception as exc:
+            logger.debug("radio click failed: %s", exc)
+    try:
+        radio.check(force=True, timeout=3000)
+        page.wait_for_timeout(100)
+        return radio.is_checked()
+    except Exception:
+        return False
+
+
 def choose_required_options(page: Page, logger) -> None:
+    dismiss_overlays(page, logger)
     selectors = (
         "form[action*='cart'] select",
         "select[name*='super_attribute']",
@@ -922,8 +997,7 @@ def choose_required_options(page: Page, logger) -> None:
             if radio.is_checked():
                 checked_names.add(name)
                 continue
-            if _is_visible(radio):
-                radio.click()
+            if _select_radio(page, radio, logger):
                 checked_names.add(name)
                 page.wait_for_timeout(150)
     except Exception:
@@ -933,8 +1007,23 @@ def choose_required_options(page: Page, logger) -> None:
         attributes = page.locator(".swatch-attribute")
         for index in range(min(attributes.count(), 10)):
             attribute = attributes.nth(index)
+            try:
+                if attribute.locator("input[type='radio']:checked").count() > 0:
+                    continue
+            except Exception:
+                pass
             first_swatch = attribute.locator(".swatch-option").first
             if _is_visible(first_swatch, require_enabled=False):
+                try:
+                    is_radio_label = first_swatch.evaluate(
+                        """el => !!(el.tagName === 'LABEL' && el.htmlFor &&
+                            document.getElementById(el.htmlFor) &&
+                            document.getElementById(el.htmlFor).type === 'radio')"""
+                    )
+                except Exception:
+                    is_radio_label = False
+                if is_radio_label:
+                    continue
                 try:
                     first_swatch.click()
                     page.wait_for_timeout(150)
@@ -945,6 +1034,21 @@ def choose_required_options(page: Page, logger) -> None:
 
     page.wait_for_timeout(300)
     logger.info("selected required product options")
+
+
+def _has_required_options(page: Page) -> bool:
+    for selector in (
+        "select[name*='super_attribute']",
+        ".product-options-wrapper select",
+        ".product-options-wrapper input[type='radio']",
+        ".swatch-attribute",
+    ):
+        try:
+            if page.locator(selector).count() > 0:
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def cart_state(page: Page) -> dict:
@@ -1217,6 +1321,12 @@ def add_product_to_cart(
             if _submit_add_form(page, logger):
                 return _confirm_cart(page, options, logger)
             raise CheckoutError("add-to-cart button not found on the product page")
+
+    if add_button is not None and _has_required_options(page):
+        choose_required_options(page, logger)
+        refreshed_add = _find_add_button(page, require_enabled=True)
+        if refreshed_add is not None:
+            add_button = refreshed_add
 
     confirmed = False
     follow_up_clicked = False
